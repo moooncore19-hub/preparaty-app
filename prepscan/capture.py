@@ -73,23 +73,25 @@ class Capturer:
         img = None
         used = ""
         want_mss = self.method == "mss" or (self.method == "auto" and not self._mss_broken)
+        fallback_ok = sys.platform == "darwin"     # на Windows mss — єдиний і надійний спосіб
         if want_mss:
             try:
                 img = _grab_mss(rect)
                 used = "mss"
-                if self.method == "auto" and _looks_empty(img):
+                if self.method == "auto" and fallback_ok and _looks_empty(img):
                     self._mss_broken = True
                     img = None
             except Exception:
-                if self.method == "auto":
+                if self.method == "auto" and fallback_ok:
                     self._mss_broken = True
                 img = None
         if img is None and self.method != "mss" and sys.platform == "darwin":
             img = _grab_screencapture(rect)
             used = "screencapture"
         if img is None:
-            raise RuntimeError("Не вдалося зробити знімок екрана. Перевірте дозвіл «Запис екрана» "
-                               "у Системних параметрах → Приватність і безпека.")
+            raise RuntimeError("Не вдалося зробити знімок екрана." + (
+                " Перевірте дозвіл «Запис екрана» у Системних параметрах → Приватність і безпека."
+                if sys.platform == "darwin" else ""))
         scale = img.shape[1] / float(max(1, rect[2]))
         return Shot(img, rect, scale, used)
 

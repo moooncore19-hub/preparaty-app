@@ -20,7 +20,11 @@ from . import capture, updater
 from .ai import MODELS
 from .db import Database, parse_docx
 from .engine import Engine
-from .hotkey import CMD, CTRL, F_KEYS, GlobalHotkey, hotkey_text, qt_mods_to_carbon
+from .hotkey import HOTKEY_RULE, GlobalHotkey, hotkey_text, qt_mods_to_carbon, valid_hotkey
+from . import platform_win
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 from .paths import active_db_dir, bundled_data_dir, user_db_dir, user_dir
 from .settings import Settings
 
@@ -268,12 +272,12 @@ class HotkeyButton(QPushButton):
             return
         if e.key() in (Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Meta, Qt.Key.Key_Alt):
             mods = qt_mods_to_carbon(e.modifiers())
-            self.setText(hotkey_text({"keycode": -1, "mods": mods}).replace("#-1", "…"))
+            self.setText(hotkey_text({"keycode": -1, "mods": mods}))
             return
         code = int(e.nativeVirtualKey())
         mods = qt_mods_to_carbon(e.modifiers())
-        if sys.platform == "darwin" and not (mods & (CMD | CTRL)) and code not in F_KEYS:
-            self.setText("Потрібен ⌘ або ⌃ (або F-клавіша)")
+        if (IS_MAC or IS_WIN) and not valid_hotkey({"keycode": code, "mods": mods}):
+            self.setText(HOTKEY_RULE)
             QTimer.singleShot(1300, lambda: self.recording and self.setText("Натисніть комбінацію…"))
             return
         self.hk = {"keycode": code, "mods": mods}
@@ -425,6 +429,7 @@ class MainWindow(QWidget):
     upd_error = Signal(str, bool)
     upd_progress = Signal(int, int)
     upd_done = Signal(str)                # mode
+    hotkey_pressed = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -464,7 +469,8 @@ class MainWindow(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(lambda: self.trigger(auto=True))
 
-        self.hotkey = GlobalHotkey(lambda: QTimer.singleShot(0, lambda: self.trigger(auto=False)))
+        self.hotkey_pressed.connect(lambda: self.trigger(auto=False))
+        self.hotkey = GlobalHotkey(self.hotkey_pressed.emit)
         self._local_shortcut: Optional[QShortcut] = None
         self.apply_hotkey()
         self.apply_mode()
@@ -739,10 +745,11 @@ class MainWindow(QWidget):
         g.addLayout(r)
 
         # --- дозволи
-        g = group("Дозволи macOS")
-        pb = QPushButton("Запис екрана…")
-        pb.clicked.connect(self._fix_permission)
-        row(g, "Запис екрана", pb, "Потрібен для знімків. Після надання — перезапуск програми")
+        if IS_MAC:
+            g = group("Дозволи macOS")
+            pb = QPushButton("Запис екрана…")
+            pb.clicked.connect(self._fix_permission)
+            row(g, "Запис екрана", pb, "Потрібен для знімків. Після надання — перезапуск програми")
         lay.addStretch(1)
         lay.addWidget(label("Ознаки препаратів у базі складено за класичними морфологічними "
                             "критеріями. Здогадка ШІ може помилятися — звіряйте.", "faint", wrap=True))
@@ -756,10 +763,13 @@ class MainWindow(QWidget):
         self.screen_cb.blockSignals(True)
         self.screen_cb.clear()
         self.screen_cb.addItem("Під курсором", "cursor")
-        for i, scr in enumerate(QGuiApplication.screens(), 1):
-            g = scr.geometry()
-            self.screen_cb.addItem(f"Екран {i} · {g.width()}×{g.height()}", str(i))
-        if len(QGuiApplication.screens()) > 1:
+        if IS_WIN:
+            sizes = [(w, h) for (_x, _y, w, h) in platform_win.monitors()]
+        else:
+            sizes = [(scr.geometry().width(), scr.geometry().height()) for scr in QGuiApplication.screens()]
+        for i, (w, h) in enumerate(sizes, 1):
+            self.screen_cb.addItem(f"Екран {i} · {w}×{h}", str(i))
+        if len(sizes) > 1:
             self.screen_cb.addItem("Усі екрани", "all")
         idx = self.screen_cb.findData(str(self.s["screen"]))
         self.screen_cb.setCurrentIndex(max(0, idx))
@@ -788,6 +798,10 @@ class MainWindow(QWidget):
 
     def restart_app(self) -> None:
         self._shutdown()
+        if IS_WIN and getattr(sys, "frozen", False):
+            subprocess.Popen([sys.executable], creationflags=0x00000008 | 0x00000200, close_fds=True)
+            QApplication.quit()
+            return
         app = updater.app_bundle_path()
         if app:
             subprocess.Popen(["/bin/sh", "-c", f'sleep 1; /usr/bin/open -n "{app}"'],
@@ -797,6 +811,8 @@ class MainWindow(QWidget):
             updater.restart_source()
 
     def capture_rect(self):
+        if IS_WIN:
+            return self._capture_rect_win()
         screens = QGuiApplication.screens()
         sel = str(self.s["screen"])
         if sel == "all" and screens:
@@ -809,6 +825,27 @@ class MainWindow(QWidget):
             scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
             r = scr.geometry()
         return (r.x(), r.y(), r.width(), r.height())
+
+    def _capture_rect_win(self):
+        sel = str(self.s["screen"])
+        mons = platform_win.monitors()
+        r = None
+        if sel == "all":
+            r = platform_win.all_monitors()
+        elif sel.isdigit() and 1 <= int(sel) <= len(mons):
+            r = mons[int(sel) - 1]
+        if r is None:
+            r = platform_win.cursor_monitor() or (mons[0] if mons else (0, 0, 1920, 1080))
+        return r
+
+    def own_window_masks(self):
+        if not self.isVisible() or self.isMinimized():
+            return []
+        if IS_WIN:
+            r = platform_win.window_rect(int(self.winId()))
+            return [r] if r else []
+        g = self.frameGeometry()
+        return [(g.x(), g.y(), g.width(), g.height())]
 
     # ---------------------------------------------------------- режими / клавіші
     def set_mode(self, mode: str) -> None:
@@ -1009,9 +1046,7 @@ class MainWindow(QWidget):
         self.busy = True
         if not auto:
             self.set_status("Сканування…", "busy")
-        g = self.frameGeometry()
-        masks = [(g.x(), g.y(), g.width(), g.height())] if self.isVisible() and not self.isMinimized() else []
-        job = {"rect": self.capture_rect(), "masks": masks, "auto": auto,
+        job = {"rect": self.capture_rect(), "masks": self.own_window_masks(), "auto": auto,
                "quality": self.s["quality"], "min_inliers": self.s["min_inliers"],
                "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
@@ -1149,8 +1184,11 @@ def _open_path(p: str) -> None:
 def run() -> int:
     if hasattr(Qt, "HighDpiScaleFactorRoundingPolicy"):
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    platform_win.set_app_id("ua.prepscanner.app")
     app = QApplication(sys.argv)
     app.setApplicationName("Препарати")
+    if IS_WIN:
+        app.setFont(QFont("Segoe UI", 10))
     app.setOrganizationName("PrepScanner")
     try:
         app.styleHints().setColorScheme(Qt.ColorScheme.Dark)

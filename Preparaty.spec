@@ -2,6 +2,7 @@
 # Збірка: pyinstaller --noconfirm Preparaty.spec
 import os
 import re
+import sys
 
 ROOT = os.path.abspath(SPECPATH)  # noqa: F821
 with open(os.path.join(ROOT, "prepscan", "version.py"), encoding="utf-8") as f:
@@ -24,6 +25,7 @@ exe = EXE(  # noqa: F821
     console=False,
     upx=False,
     argv_emulation=False,
+    icon=os.path.join(ROOT, "data", "ui", "icon.ico") if sys.platform == "win32" else None,
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="Preparaty", upx=False)  # noqa: F821
 app = BUNDLE(  # noqa: F821

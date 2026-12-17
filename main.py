@@ -26,8 +26,13 @@ def selftest() -> int:
     res, st = m.find(scr)
     ok = bool(res) and res[0].image_id == f
     from prepscan import updater
-    print(f"selftest v{__version__}: updates={updater.mode_text()} bundled_index={os.path.exists(bundled)} "
-          f"entries={len(db.entries)} match={ok} time={st.get('time', 0):.2f}s")
+    line = (f"selftest v{__version__}: updates={updater.mode_text()} bundled_index={os.path.exists(bundled)} "
+            f"entries={len(db.entries)} match={ok} time={st.get('time', 0):.2f}s")
+    print(line)
+    out = os.environ.get("PREP_SELFTEST_OUT")
+    if out:   # у віконній збірці Windows немає консолі — пишемо у файл
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(line + "\n")
     return 0 if ok else 1
 
 

@@ -154,9 +154,14 @@ def _check_github() -> Optional[UpdateInfo]:
     ver = str(rel.get("tag_name", "")).lstrip("vV")
     if not ver or not is_newer(ver, __version__):
         return None
-    arch = _arch()
-    assets = [a for a in rel.get("assets", []) if str(a.get("name", "")).endswith(".dmg")]
-    pick = next((a for a in assets if arch in a["name"]), None) or (assets[0] if len(assets) == 1 else None)
+    if sys.platform == "win32":
+        assets = [a for a in rel.get("assets", []) if str(a.get("name", "")).endswith("-setup.exe")]
+        pick = assets[0] if assets else None
+    else:
+        arch = _arch()
+        assets = [a for a in rel.get("assets", []) if str(a.get("name", "")).endswith(".dmg")]
+        # лише своя архітектура: Intel-збірка на Apple Silicon працювала б через Rosetta і «застрягла» б на Intel
+        pick = next((a for a in assets if a["name"].endswith(f"-{arch}.dmg")), None)
     if pick is None:
         return None
     notes = (rel.get("body") or "").strip()
@@ -179,6 +184,10 @@ def app_bundle_path() -> Optional[str]:
 
 
 def can_self_update() -> Tuple[bool, str]:
+    if sys.platform == "win32":
+        if not is_frozen():
+            return False, "Автооновлення працює лише для встановленої програми."
+        return True, ""
     app = app_bundle_path()
     if not app:
         return False, "Автооновлення працює лише для встановленого застосунку."
@@ -195,7 +204,7 @@ def can_self_update() -> Tuple[bool, str]:
 
 def download(info: UpdateInfo, progress: Optional[Callable[[int, int], None]] = None) -> str:
     tmp = tempfile.mkdtemp(prefix="prep_update_")
-    path = os.path.join(tmp, info.asset_name or "update.dmg")
+    path = os.path.join(tmp, info.asset_name or ("update.exe" if sys.platform == "win32" else "update.dmg"))
     if _token() and info.asset_api_url:
         resp = _open(info.asset_api_url, "application/octet-stream", timeout=60)
     else:
@@ -216,7 +225,34 @@ def download(info: UpdateInfo, progress: Optional[Callable[[int, int], None]] = 
     return path
 
 
-def install_app(dmg: str) -> None:
+def install_app(path: str) -> None:
+    if sys.platform == "win32":
+        _install_windows(path)
+    else:
+        _install_mac(path)
+
+
+def _install_windows(setup_exe: str) -> None:
+    """Після виходу програми тихо запускає інсталятор нової версії, потім саму програму."""
+    ok, why = can_self_update()
+    if not ok:
+        raise UpdateError(why)
+
+    def q(p: str) -> str:
+        return "'" + p.replace("'", "''") + "'"
+
+    ps = (f"Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue; "
+          f"$p = Start-Process -FilePath {q(setup_exe)} "
+          f"-ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru; "
+          f"Remove-Item -LiteralPath {q(setup_exe)} -ErrorAction SilentlyContinue; "
+          f"Start-Process -FilePath {q(sys.executable)}")
+    flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                      "-WindowStyle", "Hidden", "-Command", ps],
+                     creationflags=flags, close_fds=True)
+
+
+def _install_mac(dmg: str) -> None:
     """Готує нову версію поруч зі старою і запускає помічник, що підмінить її після виходу."""
     ok, why = can_self_update()
     if not ok:

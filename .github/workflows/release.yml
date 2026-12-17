@@ -100,11 +100,72 @@ jobs:
 
       - uses: actions/upload-artifact@v6
         with:
-          name: dmg-${{ steps.ver.outputs.arch }}
+          name: pkg-mac-${{ steps.ver.outputs.arch }}
           path: "*.dmg"
 
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Версія
+        id: ver
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then V="${{ github.event.inputs.version }}"; else V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Залежності
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.10"
+
+      - name: Підготовка (версія, репозиторій оновлень, готовий індекс)
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: |
+          python tools/write_build_info.py "${{ steps.ver.outputs.version }}" "$GITHUB_REPOSITORY"
+          python tools/build_index.py
+
+      - name: Збірка
+        run: pyinstaller --noconfirm Preparaty.spec
+
+      - name: Перевірка зібраної програми
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "selftest.txt"
+          $env:PREP_SELFTEST_OUT = $out
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "appdata"
+          $p = Start-Process -FilePath "dist\Preparaty\Preparaty.exe" -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "selftest завершився з кодом $($p.ExitCode)" }
+
+      - name: Інсталятор (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y | Out-Null
+            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          }
+          $v = "${{ steps.ver.outputs.version }}"
+          & $iscc.FullName "/DAppVersion=$v" "/DOutputBase=Preparaty-$v-windows-x64-setup" "installer\preparaty.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC завершився з кодом $LASTEXITCODE" }
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pkg-windows
+          path: out/*.exe
+
   release:
-    needs: build
+    needs: [build, build-windows]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -114,7 +175,7 @@ jobs:
       - uses: actions/download-artifact@v6
         with:
           path: out
-          pattern: dmg-*
+          pattern: pkg-*
           merge-multiple: true
       - name: Публікація релізу
         env:
@@ -122,13 +183,13 @@ jobs:
         run: |
           set -e
           ls -lh out
-          ls out/*.dmg >/dev/null
+          ls out/*.dmg out/*.exe 2>/dev/null | grep -q . || { echo "Немає жодного файлу для релізу"; exit 1; }
           if [ -n "${{ github.event.inputs.version }}" ]; then TAG="v${{ github.event.inputs.version }}"; else TAG="$GITHUB_REF_NAME"; fi
           git fetch --force --tags
           NOTES="$(git for-each-ref "refs/tags/$TAG" --format='%(contents)' | sed '/-----BEGIN/,$d')"
           [ -n "$NOTES" ] || NOTES="Оновлення $TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/*.dmg --clobber
+            gh release upload "$TAG" out/* --clobber
           else
-            gh release create "$TAG" out/*.dmg --title "Препарати $TAG" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release create "$TAG" out/* --title "Препарати $TAG" --notes "$NOTES" --target "$GITHUB_SHA"
           fi

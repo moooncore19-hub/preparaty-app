@@ -20,6 +20,8 @@ def bundled_data_dir() -> str:
 def user_dir() -> str:
     if sys.platform == "darwin":
         d = os.path.expanduser(f"~/Library/Application Support/{APP_NAME}")
+    elif sys.platform == "win32":
+        d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
     else:
         d = os.path.expanduser(f"~/.{APP_NAME.lower()}")
     os.makedirs(d, exist_ok=True)

@@ -26,15 +26,49 @@ KEY_NAMES: Dict[int, str] = {
     123: "←", 124: "→", 125: "↓", 126: "↑", 115: "Home", 119: "End", 116: "PgUp", 121: "PgDn",
     27: "-", 24: "=", 33: "[", 30: "]", 41: ";", 39: "'", 43: ",", 47: ".", 44: "/", 42: "\\", 50: "`",
 }
-F_KEYS = {k for k, v in KEY_NAMES.items() if v.startswith("F") and v[1:].isdigit()}
+IS_WIN = sys.platform == "win32"
 
-DEFAULT_HOTKEY = {"keycode": 1, "mods": CTRL | OPT}  # ⌃⌥S
+# Віртуальні коди клавіш Windows (VK_*) -> підпис
+WIN_KEY_NAMES: Dict[int, str] = {}
+WIN_KEY_NAMES.update({c: chr(c) for c in range(0x41, 0x5B)})          # A–Z
+WIN_KEY_NAMES.update({c: chr(c) for c in range(0x30, 0x3A)})          # 0–9
+WIN_KEY_NAMES.update({0x70 + i: f"F{i + 1}" for i in range(24)})      # F1–F24
+WIN_KEY_NAMES.update({0x20: "Space", 0x0D: "Enter", 0x09: "Tab", 0x1B: "Esc", 0x08: "Backspace",
+                      0x2E: "Delete", 0x2D: "Insert", 0x24: "Home", 0x23: "End", 0x21: "PgUp",
+                      0x22: "PgDn", 0x25: "←", 0x27: "→", 0x26: "↑", 0x28: "↓", 0xBD: "-", 0xBB: "=",
+                      0xDB: "[", 0xDD: "]", 0xBA: ";", 0xDE: "'", 0xBC: ",", 0xBE: ".", 0xBF: "/",
+                      0xDC: "\\", 0xC0: "`", 0x2C: "PrtSc", 0x13: "Pause"})
+WIN_MOD_NAMES = [(CTRL, "Ctrl"), (OPT, "Alt"), (SHIFT, "Shift"), (CMD, "Win")]
+
+if IS_WIN:
+    F_KEYS = set(range(0x70, 0x88))
+    DEFAULT_HOTKEY = {"keycode": 0x53, "mods": CTRL | OPT}  # Ctrl+Alt+S
+else:
+    F_KEYS = {k for k, v in KEY_NAMES.items() if v.startswith("F") and v[1:].isdigit()}
+    DEFAULT_HOTKEY = {"keycode": 1, "mods": CTRL | OPT}  # ⌃⌥S
 
 
 def hotkey_text(hk: Dict) -> str:
     mods = int(hk.get("mods", 0))
+    code = int(hk.get("keycode", -1))
+    if IS_WIN:
+        parts = [name for bit, name in WIN_MOD_NAMES if mods & bit]
+        parts.append(WIN_KEY_NAMES.get(code, "…" if code < 0 else f"#{code}"))
+        return "+".join(parts)
     s = "".join(sym for bit, sym in MOD_SYMBOLS if mods & bit)
-    return s + KEY_NAMES.get(int(hk.get("keycode", -1)), f"#{hk.get('keycode')}")
+    return s + KEY_NAMES.get(code, "…" if code < 0 else f"#{code}")
+
+
+def valid_hotkey(hk: Dict) -> bool:
+    mods, code = int(hk.get("mods", 0)), int(hk.get("keycode", -1))
+    if code in F_KEYS:
+        return True
+    if IS_WIN:
+        return bool(mods & (CTRL | OPT | CMD))
+    return bool(mods & (CMD | CTRL))
+
+
+HOTKEY_RULE = "Потрібен Ctrl, Alt або Win (або F-клавіша)" if IS_WIN else "Потрібен ⌘ або ⌃ (або F-клавіша)"
 
 
 def qt_mods_to_carbon(qt_mods) -> int:
@@ -63,8 +97,8 @@ class _EventHotKeyID(ctypes.Structure):
 _HANDLER = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
 
-class GlobalHotkey:
-    """Одна глобальна комбінація. callback викликається в головному потоці."""
+class _MacHotkey:
+    """Carbon (macOS). callback викликається в головному потоці."""
 
     def __init__(self, callback: Callable[[], None]) -> None:
         self.callback = callback
@@ -123,3 +157,30 @@ class GlobalHotkey:
             except Exception:
                 pass
             self._ref = ctypes.c_void_p()
+
+
+class GlobalHotkey:
+    """Глобальна гаряча клавіша для поточної ОС."""
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        if IS_WIN:
+            from .platform_win import WinHotkey
+            self._impl = WinHotkey(callback)
+        else:
+            self._impl = _MacHotkey(callback)
+
+    @property
+    def available(self) -> bool:
+        return bool(self._impl.available)
+
+    def register(self, hk: Dict) -> bool:
+        if IS_WIN:
+            from .platform_win import MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN
+            m = int(hk.get("mods", 0))
+            mw = ((MOD_CONTROL if m & CTRL else 0) | (MOD_ALT if m & OPT else 0)
+                  | (MOD_SHIFT if m & SHIFT else 0) | (MOD_WIN if m & CMD else 0))
+            return self._impl.register(hk, mw)
+        return self._impl.register(hk)
+
+    def unregister(self) -> None:
+        self._impl.unregister()
