@@ -13,6 +13,10 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   build:
     strategy:
@@ -149,11 +153,9 @@ jobs:
       - name: Інсталятор (Inno Setup)
         shell: pwsh
         run: |
-          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y | Out-Null
-            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
-          }
+          choco upgrade innosetup --no-progress -y | Out-Null
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          Write-Host "ISCC: $($iscc.FullName)"
           $v = "${{ steps.ver.outputs.version }}"
           & $iscc.FullName "/DAppVersion=$v" "/DOutputBase=Preparaty-$v-windows-x64-setup" "installer\preparaty.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC завершився з кодом $LASTEXITCODE" }
