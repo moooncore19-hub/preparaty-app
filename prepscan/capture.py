@@ -97,8 +97,14 @@ class Capturer:
 
 
 # ---------------------------------------------------------------- дозволи macOS
+_CG = None
+
+
 def _cg():
-    return ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    global _CG
+    if _CG is None:
+        _CG = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    return _CG
 
 
 def has_screen_permission() -> bool:

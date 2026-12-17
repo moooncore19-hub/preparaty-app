@@ -7,17 +7,20 @@ import time
 import traceback
 from typing import Dict, List, Optional
 
-import cv2
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
 from . import ai
+from .aiguard import AIGuard, NOVEL_FRAC, UNCHANGED_FRAC, diff_frac, is_blank, signature
+
+SMALL_CHANGE_RESCAN = 5.0
 from .capture import Capturer
 from .db import Database
+from .idle import seconds_since_input
 from .matcher import QUERY_MAX_SIDE, Matcher
 from .paths import bundled_data_dir, index_cache_path
 
-AI_AUTO_COOLDOWN = 12.0   # сек між запитами до ШІ в авто-режимі
+AI_SKIP_TEXT = {"idle": "ШІ на паузі: немає активності", "seen": ""}
 
 
 class Engine(QObject):
@@ -26,17 +29,18 @@ class Engine(QObject):
     result = Signal(dict)
     ai_result = Signal(dict)
     ai_error = Signal(int, str)          # frame_id, текст
+    usage = Signal(int, float)           # запитів за сесію, вартість за сесію ($)
 
     def __init__(self) -> None:
         super().__init__()
         self.db: Optional[Database] = None
         self.matcher = Matcher()
         self.capturer = Capturer("auto")
-        self._last_sig: Optional[np.ndarray] = None
+        self.guard = AIGuard()
+        self._last_sig: Optional[np.ndarray] = None    # останній оброблений кадр
+        self._last_match_t = 0.0
         self._frame = 0
-        self._ai_busy = threading.Event()
         self._catalog = ""
-        self._ai_last = 0.0
 
     # ------------------------------------------------------------ база
     @Slot(str)
@@ -67,72 +71,100 @@ class Engine(QObject):
     # ------------------------------------------------------------ сканування
     @Slot(dict)
     def scan(self, job: Dict) -> None:
-        """job: rect, masks(логічні), auto, quality, min_inliers, capture,
-        ai_enabled, ai_in_auto, api_key, model."""
+        """job: rect, masks, auto, quality, min_inliers, capture, ai_enabled, ai_in_auto,
+        api_key, model, idle_pause_min."""
         if self.db is None or not self.matcher.ready:
             self.result.emit({"skipped": True, "reason": "not_ready"})
             return
         try:
+            auto = bool(job.get("auto"))
             self.capturer.method = job.get("capture", "auto")
             t0 = time.perf_counter()
             shot = self.capturer.grab(job["rect"])
-            t_cap = time.perf_counter() - t0
             img = shot.image
             rx, ry = job["rect"][0], job["rect"][1]
-            masks = []
             for (x, y, w, h) in job.get("masks", []):
-                masks.append((int((x - rx) * shot.scale), int((y - ry) * shot.scale),
-                              int(w * shot.scale), int(h * shot.scale)))
-            for (x, y, w, h) in masks:
+                x, y = int((x - rx) * shot.scale), int((y - ry) * shot.scale)
+                w, h = int(w * shot.scale), int(h * shot.scale)
                 img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] = 0
 
-            # пропуск незмінного кадру в авто-режимі
-            sig = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (96, 60),
-                             interpolation=cv2.INTER_AREA).astype(np.int16)
-            changed = self._last_sig is None or float(np.abs(sig - self._last_sig).mean()) > 1.5
-            self._last_sig = sig
-            if job.get("auto") and not changed:
+            sig = signature(img)
+            frac_last = diff_frac(sig, self._last_sig)
+            # дрібні зміни (відео-плитки Zoom, курсор, годинник) перезапускають пошук не частіше
+            # ніж раз на small_rescan_sec с (налаштовується; 0 — на кожному такті)
+            unchanged = frac_last < UNCHANGED_FRAC or (
+                auto and frac_last < NOVEL_FRAC
+                and time.monotonic() - self._last_match_t < float(job.get("small_rescan_sec", SMALL_CHANGE_RESCAN)))
+            if auto and unchanged:
                 self.result.emit({"skipped": True, "reason": "unchanged"})
                 return
 
+            ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
+
+            self._last_sig = sig
+            self._last_match_t = time.monotonic()
             self._frame += 1
-            frame = self._frame
             max_side = QUERY_MAX_SIDE if job.get("quality", "high") == "high" else 2000
-            matches, st = self.matcher.find(img, max_side=max_side,
-                                            min_inliers=int(job.get("min_inliers", 10)))
+            matches, _st = self.matcher.find(img, max_side=max_side,
+                                             min_inliers=int(job.get("min_inliers", 10)))
             out: List[Dict] = []
             for m in matches:
                 for eid in self.db.image_to_entries.get(m.image_id, []):
                     out.append({"entry_id": eid, "image": m.image_id, "confidence": m.confidence,
                                 "inliers": m.inliers, "box": m.box})
-            res = {"frame": frame, "matches": out, "time": time.perf_counter() - t0,
-                   "capture_time": t_cap, "method": shot.method, "auto": bool(job.get("auto")),
-                   "ai_pending": False}
-            want_ai = (not out and job.get("ai_enabled") and job.get("api_key")
-                       and (not job.get("auto") or job.get("ai_in_auto")))
-            if want_ai and job.get("auto") and (self._ai_busy.is_set()
-                                                or time.monotonic() - self._ai_last < AI_AUTO_COOLDOWN):
-                want_ai = False
-                self._last_sig = None   # повторимо цей кадр на наступному такті
-            if want_ai:
-                self._ai_last = time.monotonic()
-                res["ai_pending"] = True
-                self._ai_busy.set()
-                threading.Thread(target=self._run_ai, daemon=True,
-                                 args=(frame, img.copy(), job["api_key"], job["model"])).start()
-            elif not out and job.get("ai_enabled") and not job.get("api_key"):
-                res["ai_hint"] = True
+            res = {"frame": self._frame, "matches": out, "time": time.perf_counter() - t0,
+                   "method": shot.method, "auto": auto, "ai_pending": False}
+            cached = None
+            if not out:
+                if job.get("ai_enabled") and not job.get("api_key"):
+                    res["ai_hint"] = True
+                elif ai_ok:
+                    cached = self._decide_ai(res, img, sig, job, ai_ok=ai_ok)
             self.result.emit(res)
+            if cached:
+                self.ai_result.emit(cached)   # після result, щоб інтерфейс уже знав номер кадру
         except Exception as e:
             traceback.print_exc()
             self.result.emit({"skipped": True, "reason": "error", "error": str(e)})
 
-    def _run_ai(self, frame: int, img: np.ndarray, key: str, model: str) -> None:
+    def _decide_ai(self, res: Dict, img: np.ndarray, sig: np.ndarray, job: Dict,
+                   ai_ok: bool) -> Optional[Dict]:
+        """Запускає запит до ШІ, якщо він потрібен і дозволений. Повертає відповідь із кешу (без запиту)."""
+        if not ai_ok:
+            return None
+        frame = res["frame"]
+        auto = bool(job.get("auto"))
+        if is_blank(img):
+            return None
+        cached = self.guard.cached(sig)
+        if cached is not None:
+            r = dict(cached)
+            r.update(frame=frame, cached=True, time=0.0)
+            res["ai_pending"] = True
+            return r
+        if auto:
+            if not job.get("ai_in_auto"):
+                return None
+            idle_limit = float(job.get("idle_pause_min", 10)) * 60.0
+            ok, why = self.guard.auto_decision(sig, seconds_since_input(), idle_limit)
+            if not ok:
+                if AI_SKIP_TEXT.get(why):
+                    res["ai_note"] = AI_SKIP_TEXT[why]
+                return None
+        self.guard.mark_sent(sig)
+        res["ai_pending"] = True
+        threading.Thread(target=self._run_ai, daemon=True,
+                         args=(frame, img.copy(), sig, job["api_key"], job["model"])).start()
+        return None
+
+    def _run_ai(self, frame: int, img: np.ndarray, sig: np.ndarray, key: str, model: str) -> None:
         try:
             r = ai.guess(img, key, model, self._catalog)
+            self.guard.add_cost(r.get("cost", 0.0))
+            self.guard.store(sig, {"items": r.get("items", [])})
             r["frame"] = frame
             self.ai_result.emit(r)
         except Exception as e:
             self.ai_error.emit(frame, str(e))
         finally:
-            self._ai_busy.clear()
+            self.usage.emit(self.guard.session_calls, self.guard.session_cost)

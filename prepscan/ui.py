@@ -11,12 +11,12 @@ from PySide6.QtCore import (QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt,
                             QUrl, Property, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon,
                            QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from . import capture, updater
+from . import capture, glass, updater
 from .ai import MODELS
 from .db import Database, parse_docx
 from .engine import Engine
@@ -28,82 +28,94 @@ IS_MAC = sys.platform == "darwin"
 from .paths import active_db_dir, bundled_data_dir, user_db_dir, user_dir
 from .settings import Settings
 
-# ------------------------------------------------------------------ палітра
-BG = "#0E1014"
-SURFACE = "#161920"
-SURFACE2 = "#1C2028"
-BORDER = "#252A34"
-TEXT = "#E7E9EE"
-MUTED = "#8A92A1"
-FAINT = "#5D6573"
-ACCENT = "#8B9BFF"
-GREEN = "#4ADE95"
-AMBER = "#F2B65A"
-RED = "#F2716B"
+# ------------------------------------------------------------------ палітра («рідке скло»)
+BG = "#0A0C11"
+TEXT = "#F2F4F8"
+MUTED = "#A3AAB8"
+FAINT = "#7C8494"
+ACCENT = "#7FA8FF"
+GREEN = "#5BE49B"
+AMBER = "#FFC46B"
+RED = "#FF7A72"
+# скло: напівпрозорі заливки поверх статичного фону (без розмиття в реальному часі —
+# ідеально чіткий текст і майже нульове навантаження)
+GLASS = "rgba(255, 255, 255, 18)"
+GLASS_HI = "rgba(255, 255, 255, 30)"
+GLASS_PRESS = "rgba(255, 255, 255, 12)"
+EDGE = "rgba(255, 255, 255, 34)"
+EDGE_TOP = "rgba(255, 255, 255, 70)"
+SURFACE2 = "#1F232C"     # для випадаючих списків і підказок (суцільний, щоб читалося)
+BORDER = "#2C313C"
 
 QSS = f"""
 QWidget {{ color: {TEXT}; font-size: 13px; }}
-QWidget#Root, QStackedWidget, QWidget#Page {{ background: {BG}; }}
+QWidget#Root {{ background: transparent; }}
+QStackedWidget, QWidget#Page {{ background: transparent; }}
 QLabel {{ background: transparent; }}
-QLabel[role="title"] {{ font-size: 18px; font-weight: 600; letter-spacing: 0.2px; }}
+QLabel[role="title"] {{ font-size: 20px; font-weight: 700; letter-spacing: 0.2px; }}
 QLabel[role="sub"] {{ color: {MUTED}; font-size: 12px; }}
 QLabel[role="muted"] {{ color: {MUTED}; }}
 QLabel[role="faint"] {{ color: {FAINT}; font-size: 11px; }}
-QLabel[role="caps"] {{ color: {FAINT}; font-size: 10px; font-weight: 600; letter-spacing: 1.2px; }}
-QLabel[role="cardtitle"] {{ font-size: 15px; font-weight: 600; }}
-QLabel[role="field"] {{ color: #C9CED8; font-size: 12px; }}
+QLabel[role="caps"] {{ color: {FAINT}; font-size: 10px; font-weight: 700; letter-spacing: 1.3px; padding-left: 6px; }}
+QLabel[role="cardtitle"] {{ font-size: 15px; font-weight: 650; }}
+QLabel[role="field"] {{ color: #D9DDE5; font-size: 12px; }}
 QLabel[role="feature"] {{ color: {TEXT}; font-size: 13px; }}
 QLabel[role="empty"] {{ color: {FAINT}; font-size: 13px; }}
 
-QPushButton {{ background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 9px;
-              padding: 7px 12px; color: {TEXT}; }}
-QPushButton:hover {{ background: #232835; }}
-QPushButton:pressed {{ background: #1A1E27; }}
+QPushButton {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP};
+              border-radius: 14px; padding: 7px 14px; color: {TEXT}; }}
+QPushButton:hover {{ background: {GLASS_HI}; }}
+QPushButton:pressed {{ background: {GLASS_PRESS}; }}
 QPushButton:disabled {{ color: {FAINT}; }}
-QPushButton#Primary {{ background: {ACCENT}; color: #0B0D12; border: none; border-radius: 12px;
-                      padding: 12px 16px; font-size: 14px; font-weight: 600; }}
-QPushButton#Primary:hover {{ background: #9CAAFF; }}
-QPushButton#Primary:pressed {{ background: #7A8AF0; }}
-QPushButton#Primary:disabled {{ background: #3A4160; color: #8088A8; }}
-QPushButton#Icon {{ background: transparent; border: none; border-radius: 8px; padding: 4px 8px;
-                   font-size: 17px; color: {MUTED}; }}
-QPushButton#Icon:hover {{ background: {SURFACE2}; color: {TEXT}; }}
-QPushButton#Seg {{ background: transparent; border: none; border-radius: 8px; padding: 7px 0;
-                  color: {MUTED}; font-weight: 500; }}
-QPushButton#Seg:checked {{ background: #2A3040; color: {TEXT}; }}
-QPushButton#Seg:hover:!checked {{ color: {TEXT}; }}
-QPushButton#Hotkey {{ font-size: 14px; font-weight: 600; min-width: 110px; }}
+QPushButton#Primary {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFFFFF, stop:1 #DDE3EE);
+                      color: #0B0E14; border: 1px solid rgba(255,255,255,200); border-radius: 18px;
+                      padding: 12px 18px; font-size: 14px; font-weight: 650; }}
+QPushButton#Primary:hover {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFFFFF, stop:1 #EBEFF6); }}
+QPushButton#Primary:pressed {{ background: #CDD4E0; }}
+QPushButton#Primary:disabled {{ background: rgba(255,255,255,40); color: rgba(255,255,255,110); border-color: {EDGE}; }}
+QPushButton#Icon {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP};
+                   border-radius: 17px; min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px;
+                   padding: 0; font-size: 16px; color: {TEXT}; }}
+QPushButton#Icon:hover {{ background: {GLASS_HI}; }}
+QPushButton#Seg {{ background: transparent; border: none; border-radius: 13px; padding: 7px 0;
+                  color: {MUTED}; font-weight: 600; }}
+QPushButton#Seg:checked {{ background: rgba(255,255,255,235); color: #0B0E14; }}
+QPushButton#Seg:hover:!checked {{ color: {TEXT}; background: rgba(255,255,255,10); }}
+QPushButton#Hotkey {{ font-size: 14px; font-weight: 650; min-width: 110px; }}
 QPushButton#Hotkey[recording="true"] {{ border: 1px solid {ACCENT}; color: {ACCENT}; }}
 QPushButton#Link {{ background: transparent; border: none; color: {ACCENT}; padding: 2px 0; text-align: left; }}
 
-QFrame#SegBox {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 10px; }}
-QFrame#Card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 14px; }}
-QFrame#Card[kind="ai"] {{ border: 1px solid #4A3E22; }}
-QFrame#Card[kind="banner"] {{ border: 1px solid #4A3E22; background: #1B1913; }}
-QFrame#Card[kind="update"] {{ border: 1px solid #2E3666; background: #141729; }}
-QFrame#Group {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 14px; }}
-QFrame#Sep {{ background: {BORDER}; max-height: 1px; min-height: 1px; border: none; }}
+QFrame#SegBox {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 17px; }}
+QFrame#Card {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 22px; }}
+QFrame#Card[kind="ai"] {{ border: 1px solid rgba(255,196,107,70); border-top-color: rgba(255,214,150,120); }}
+QFrame#Card[kind="banner"] {{ background: rgba(255,196,107,22); border: 1px solid rgba(255,196,107,80); }}
+QFrame#Card[kind="update"] {{ background: rgba(127,168,255,26); border: 1px solid rgba(127,168,255,90); }}
+QFrame#Group {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 22px; }}
+QFrame#Sep {{ background: rgba(255,255,255,22); max-height: 1px; min-height: 1px; border: none; }}
 
-QLabel#Chip {{ background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 7px;
-              padding: 2px 7px; font-size: 11px; color: #C9CED8; }}
-QLabel#Chip[tone="green"] {{ color: {GREEN}; border-color: #1F4A36; background: #12221B; }}
-QLabel#Chip[tone="amber"] {{ color: {AMBER}; border-color: #4A3E22; background: #221C12; }}
-QLabel#Chip[tone="accent"] {{ color: {ACCENT}; border-color: #2E3666; background: #171B30; }}
+QLabel#Chip {{ background: rgba(255,255,255,20); border: 1px solid rgba(255,255,255,34); border-radius: 9px;
+              padding: 2px 8px; font-size: 11px; font-weight: 600; color: #E3E7EE; }}
+QLabel#Chip[tone="green"] {{ color: {GREEN}; border-color: rgba(91,228,155,90); background: rgba(91,228,155,26); }}
+QLabel#Chip[tone="amber"] {{ color: {AMBER}; border-color: rgba(255,196,107,90); background: rgba(255,196,107,26); }}
+QLabel#Chip[tone="accent"] {{ color: {ACCENT}; border-color: rgba(127,168,255,90); background: rgba(127,168,255,26); }}
 
-QLineEdit, QSpinBox, QComboBox {{ background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 9px;
-              padding: 6px 9px; selection-background-color: {ACCENT}; selection-color: #0B0D12; }}
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border: 1px solid #4B5791; }}
+QLineEdit, QSpinBox, QComboBox {{ background: rgba(255,255,255,14); border: 1px solid {EDGE}; border-radius: 12px;
+              padding: 6px 10px; selection-background-color: {ACCENT}; selection-color: #0B0E14; }}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border: 1px solid rgba(127,168,255,160); }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{ image: url("__CHEVRON__"); width: 10px; height: 6px; }}
-QComboBox QAbstractItemView {{ background: {SURFACE2}; border: 1px solid {BORDER};
-              selection-background-color: #2A3040; outline: none; }}
+QComboBox QAbstractItemView {{ background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 10px;
+              selection-background-color: rgba(127,168,255,60); outline: none; padding: 4px; }}
 QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 
+QSlider::groove:horizontal {{ height: 4px; background: rgba(255,255,255,40); border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: #FFFFFF; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; }}
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #2A303C; border-radius: 3px; min-height: 30px; }}
-QScrollBar::handle:vertical:hover {{ background: #384050; }}
+QScrollBar::handle:vertical {{ background: rgba(255,255,255,40); border-radius: 3px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: rgba(255,255,255,70); }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QToolTip {{ background: {SURFACE2}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}
@@ -194,15 +206,19 @@ class Toggle(QAbstractButton):
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        off, on = QColor("#2A303C"), QColor(ACCENT)
-        c = QColor(int(off.red() + (on.red() - off.red()) * self._pos),
-                   int(off.green() + (on.green() - off.green()) * self._pos),
-                   int(off.blue() + (on.blue() - off.blue()) * self._pos))
+        off, on = QColor(255, 255, 255, 42), QColor(ACCENT)
+        t = self._pos
+        c = QColor(int(off.red() + (on.red() - off.red()) * t),
+                   int(off.green() + (on.green() - off.green()) * t),
+                   int(off.blue() + (on.blue() - off.blue()) * t),
+                   int(off.alpha() + (on.alpha() - off.alpha()) * t))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(c)
         p.drawRoundedRect(QRectF(0, 0, 38, 22), 11, 11)
-        p.setBrush(QColor("#F4F5F8"))
+        p.setBrush(QColor(0, 0, 0, 50))
         x = 3 + self._pos * 16
+        p.drawEllipse(QRectF(x, 3.6, 16, 16))          # м'яка тінь під повзунком
+        p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(QRectF(x, 3, 16, 16))
         p.end()
 
@@ -443,6 +459,9 @@ class MainWindow(QWidget):
         self.ready = False
         self.current_frame = 0
         self.has_matches = False
+        self.ai_wait_frame = None
+        self.display_kind = "none"
+        self._pending_manual = False
 
         # фоновий рушій
         self.thread = QThread(self)
@@ -454,6 +473,7 @@ class MainWindow(QWidget):
         self.engine.result.connect(self.on_result)
         self.engine.ai_result.connect(self.on_ai)
         self.engine.ai_error.connect(self.on_ai_error)
+        self.engine.usage.connect(self.on_usage)
         self.req_load.connect(self.engine.load_db)
         self.req_scan.connect(self.engine.scan)
         self._load = self.req_load.emit
@@ -475,6 +495,18 @@ class MainWindow(QWidget):
         self.apply_hotkey()
         self.apply_mode()
         self.apply_on_top(first=True)
+
+        # прозорий фон зі справжнім розмиттям (вмикається до першого показу вікна)
+        self._blur_ok = False
+        self._bg_note = ""
+        if glass.backdrop_crashed_last_time():
+            glass.mark_backdrop(False)
+            self.s["bg_transparency"] = 0
+            self._bg_note = "Прозорість вимкнено: минулого разу система не дала її увімкнути"
+        self._translucent = int(self.s["bg_transparency"]) > 0
+        if self._translucent:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            QTimer.singleShot(150, self._apply_backdrop)
 
         if not capture.has_screen_permission():
             self.banner.show()
@@ -525,7 +557,7 @@ class MainWindow(QWidget):
         brow.setSpacing(8)
         bb = QPushButton("Надати дозвіл")
         bb.setObjectName("Primary")
-        bb.setStyleSheet("padding: 7px 14px; font-size: 13px; border-radius: 9px;")
+        bb.setStyleSheet("padding: 7px 16px; font-size: 13px; border-radius: 14px;")
         bb.setCursor(Qt.CursorShape.PointingHandCursor)
         bb.clicked.connect(self._fix_permission)
         br2 = QPushButton("Перезапустити")
@@ -552,7 +584,7 @@ class MainWindow(QWidget):
         ub.setSpacing(8)
         self.upd_btn = QPushButton("Оновити")
         self.upd_btn.setObjectName("Primary")
-        self.upd_btn.setStyleSheet("padding: 7px 16px; font-size: 13px; border-radius: 9px;")
+        self.upd_btn.setStyleSheet("padding: 7px 16px; font-size: 13px; border-radius: 14px;")
         self.upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.upd_btn.clicked.connect(self.apply_update)
         self.upd_later = QPushButton("Пізніше")
@@ -621,7 +653,7 @@ class MainWindow(QWidget):
         hdr = QHBoxLayout()
         back = QPushButton("‹")
         back.setObjectName("Icon")
-        back.setStyleSheet("font-size: 24px; padding: 0 8px 2px 4px;")
+        back.setStyleSheet("font-size: 20px; padding: 0 0 2px 0;")
         back.setCursor(Qt.CursorShape.PointingHandCursor)
         back.clicked.connect(lambda: self.stack.setCurrentIndex(0))
         hdr.addWidget(back)
@@ -633,7 +665,7 @@ class MainWindow(QWidget):
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setContentsMargins(0, 0, 12, 0)
         lay.setSpacing(14)
         sc.setWidget(body)
         outer.addWidget(sc, 1)
@@ -687,6 +719,61 @@ class MainWindow(QWidget):
         self.ontop = Toggle(bool(self.s["on_top"]))
         self.ontop.toggled.connect(lambda v: (self._set("on_top", v), self.apply_on_top()))
         row(g, "Поверх усіх вікон", self.ontop)
+        self.rescan_sp = QSpinBox()
+        self.rescan_sp.setRange(0, 600)
+        self.rescan_sp.setSuffix(" с")
+        self.rescan_sp.setValue(int(self.s["small_rescan_sec"]))
+        self.rescan_sp.setFixedWidth(90)
+        self.rescan_sp.valueChanged.connect(lambda v: self._set("small_rescan_sec", int(v)))
+        row(g, "Дрібні зміни на екрані", self.rescan_sp,
+            "Камери в Zoom, курсор, годинник: пошук по базі не частіше ніж раз на N с (0 — щоразу). "
+            "У ШІ дрібні зміни не відправляються")
+
+        # --- вигляд
+        g = group("Вигляд")
+        self.bg_cb = QComboBox()
+        for key, (name, *_rest) in glass.PRESETS.items():
+            self.bg_cb.addItem(name, key)
+        self.bg_cb.addItem("Свій колір…", "custom")
+        self.bg_cb.setCurrentIndex(max(0, self.bg_cb.findData(self.s["bg_preset"])))
+        self.bg_cb.setFixedWidth(190)
+        self.bg_cb.activated.connect(self.on_bg_preset)
+        row(g, "Колір фону", self.bg_cb)
+        self.pat_cb = QComboBox()
+        for key, name in glass.PATTERNS:
+            self.pat_cb.addItem(name, key)
+        self.pat_cb.setCurrentIndex(max(0, self.pat_cb.findData(self.s["bg_pattern"])))
+        self.pat_cb.setFixedWidth(190)
+        self.pat_cb.currentIndexChanged.connect(
+            lambda _i: (self._set("bg_pattern", self.pat_cb.currentData()), self._bg_changed()))
+        row(g, "Візерунок", self.pat_cb)
+        trow = QHBoxLayout()
+        trow.setSpacing(10)
+        self.tr_sl = QSlider(Qt.Orientation.Horizontal)
+        self.tr_sl.setRange(0, 100)
+        self.tr_sl.setSingleStep(5)
+        self.tr_sl.setPageStep(10)
+        self.tr_sl.setValue(int(self.s["bg_transparency"]))
+        self.tr_sl.setFixedWidth(140)
+        self.tr_val = label(f'{int(self.s["bg_transparency"])}%', "muted")
+        self.tr_val.setFixedWidth(40)
+        self.tr_sl.valueChanged.connect(self.on_transparency)
+        trow.addWidget(self.tr_sl)
+        trow.addWidget(self.tr_val)
+        tw = QWidget()
+        tw.setLayout(trow)
+        trow.setContentsMargins(0, 0, 0, 0)
+        row(g, "Прозорість фону", tw, "Більше 0% — справжнє розмиття того, що під вікном, як у системному склі"
+            if glass.backdrop_supported() else "Розмиття під вікном у цій системі недоступне")
+        self.tr_note = QWidget()
+        nl = QHBoxLayout(self.tr_note)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.addWidget(label("Щоб увімкнути або вимкнути прозорість, перезапустіть програму", "faint", wrap=True), 1)
+        rb = QPushButton("Перезапустити")
+        rb.clicked.connect(self.restart_app)
+        nl.addWidget(rb)
+        self.tr_note.hide()
+        g.addWidget(self.tr_note)
 
         # --- ШІ
         g = group("Здогадка ШІ (якщо немає в базі)")
@@ -695,7 +782,7 @@ class MainWindow(QWidget):
         row(g, "Увімкнено", self.ai_tg, "Знімок надсилається в Claude API")
         self.ai_auto_tg = Toggle(bool(self.s["ai_in_auto"]))
         self.ai_auto_tg.toggled.connect(lambda v: self._set("ai_in_auto", v))
-        row(g, "В авто-режимі", self.ai_auto_tg, "Лише коли екран змінився")
+        row(g, "В авто-режимі", self.ai_auto_tg, "Лише для нового екрана; повтори — з кешу, без оплати")
         key = QLineEdit(self.s["api_key"])
         key.setEchoMode(QLineEdit.EchoMode.Password)
         key.setPlaceholderText("sk-ant-…")
@@ -710,7 +797,17 @@ class MainWindow(QWidget):
         self.model_cb.setCurrentText(self.s["model"])
         self.model_cb.setFixedWidth(190)
         self.model_cb.currentTextChanged.connect(lambda t: self._set("model", t.strip()))
-        row(g, "Модель", self.model_cb, "Haiku — найшвидша, Sonnet — точніша")
+        row(g, "Модель", self.model_cb, "Haiku — у ~20 разів дешевша, Sonnet — точніша")
+        self.idle_cb = QComboBox()
+        for mins, txt in ((5, "5 хв"), (10, "10 хв"), (30, "30 хв"), (0, "Ніколи")):
+            self.idle_cb.addItem(txt, mins)
+        self.idle_cb.setCurrentIndex(max(0, self.idle_cb.findData(int(self.s["idle_pause_min"]))))
+        self.idle_cb.setFixedWidth(110)
+        self.idle_cb.currentIndexChanged.connect(lambda _i: self._set("idle_pause_min", int(self.idle_cb.currentData())))
+        row(g, "Пауза при бездіяльності", self.idle_cb, "Якщо ви нічого не натискаєте — ШІ в авто не питається")
+        self.usage_lb = label("За цей запуск: 0 запитів", "faint", wrap=True)
+        g.addWidget(sep())
+        g.addWidget(self.usage_lb)
 
         # --- база
         g = group("База препаратів")
@@ -722,11 +819,13 @@ class MainWindow(QWidget):
         b2.clicked.connect(self.reset_db)
         b3 = QPushButton("Папка даних")
         b3.clicked.connect(lambda: _open_path(user_dir()))
-        br = QHBoxLayout()
-        br.setSpacing(8)
-        for b in (b1, b2, b3):
-            br.addWidget(b)
-        br.addStretch(1)
+        from PySide6.QtWidgets import QGridLayout
+        br = QGridLayout()
+        br.setHorizontalSpacing(8)
+        br.setVerticalSpacing(8)
+        br.addWidget(b1, 0, 0)
+        br.addWidget(b2, 0, 1)
+        br.addWidget(b3, 1, 0, 1, 2)
         g.addWidget(sep())
         g.addLayout(br)
 
@@ -774,6 +873,23 @@ class MainWindow(QWidget):
         idx = self.screen_cb.findData(str(self.s["screen"]))
         self.screen_cb.setCurrentIndex(max(0, idx))
         self.screen_cb.blockSignals(False)
+
+    def on_bg_preset(self, _i: int) -> None:
+        key = self.bg_cb.currentData()
+        if key == "custom":
+            c = QColorDialog.getColor(QColor(self.s["bg_custom"]), self, "Колір фону")
+            if not c.isValid():
+                self.bg_cb.setCurrentIndex(max(0, self.bg_cb.findData(self.s["bg_preset"])))
+                return
+            self._set("bg_custom", c.name())
+        self._set("bg_preset", key)
+        self._bg_changed()
+
+    def on_transparency(self, v: int) -> None:
+        self._set("bg_transparency", int(v))
+        self.tr_val.setText(f"{int(v)}%")
+        self.tr_note.setVisible((int(v) > 0) != self._translucent)
+        self.update()
 
     def on_screen(self, _i: int) -> None:
         self._set("screen", self.screen_cb.currentData())
@@ -891,6 +1007,29 @@ class MainWindow(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         if vis:
             self.show()
+            if self._translucent:
+                QTimer.singleShot(150, self._apply_backdrop)
+
+    # ---------------------------------------------------------- фон
+    def _apply_backdrop(self) -> None:
+        if not self._translucent or not self.isVisible():
+            return
+        glass.mark_backdrop(True)            # якщо програма впаде тут — наступний запуск вимкне прозорість
+        self._blur_ok = glass.apply_backdrop(self)
+        QTimer.singleShot(4000, lambda: glass.mark_backdrop(False))
+        self.update()
+
+    def _bg_opacity(self) -> float:
+        if not self._translucent:
+            return 1.0
+        o = 1.0 - int(self.s["bg_transparency"]) / 100.0
+        if not self._blur_ok:
+            o = max(o, 0.88)                 # без розмиття повна прозорість зробила б текст нечитабельним
+        return o
+
+    def _bg_changed(self) -> None:
+        self._bg_key = None
+        self.update()
 
     # ---------------------------------------------------------- база
     def load_db(self) -> None:
@@ -911,6 +1050,9 @@ class MainWindow(QWidget):
         self.sub.setText(f"{n_entries} препаратів · {n_img} зображень")
         self.db_info.setText(f"{src.capitalize()} база: {n_entries} препаратів, {n_img} зображень.")
         self.set_status(f"Готово · {hotkey_text(self.s['hotkey'])} — сканувати", "ok")
+        if self._bg_note:
+            self.set_status(self._bg_note, "warn")
+            self._bg_note = ""
         if self.s["mode"] == "auto":
             self.trigger(auto=True)
 
@@ -1034,7 +1176,11 @@ class MainWindow(QWidget):
 
     # ---------------------------------------------------------- сканування
     def trigger(self, auto: bool) -> None:
-        if not self.ready or self.busy:
+        if not self.ready:
+            return
+        if self.busy:
+            if not auto:
+                self._pending_manual = True     # натиснули під час сканування — виконаємо одразу після
             return
         if self.hk_btn.recording:
             return
@@ -1050,62 +1196,90 @@ class MainWindow(QWidget):
                "quality": self.s["quality"], "min_inliers": self.s["min_inliers"],
                "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
-               "model": self.s["model"]}
+               "model": self.s["model"], "idle_pause_min": self.s["idle_pause_min"],
+               "small_rescan_sec": self.s["small_rescan_sec"]}
         self._scan(job)
 
     def on_result(self, res: Dict) -> None:
         self.busy = False
+        try:
+            self._handle_result(res)
+        finally:
+            if self._pending_manual:
+                self._pending_manual = False
+                QTimer.singleShot(0, lambda: self.trigger(auto=False))
+
+    def _handle_result(self, res: Dict) -> None:
         if res.get("skipped"):
-            reason = res.get("reason")
-            if reason == "error":
+            if res.get("reason") == "error":
                 self.set_status(res.get("error", "Помилка"), "error")
                 if not capture.has_screen_permission():
                     self.banner.show()
-            elif reason == "unchanged":
-                pass
             return
         self.current_frame = res["frame"]
         t = res["time"]
         ms = res["matches"]
+        auto = res.get("auto")
         if ms:
             self.has_matches = True
+            self.ai_wait_frame = None
+            self.display_kind = "match"
             self._render([("match", m) for m in ms])
             n = len({m["entry_id"] for m in ms})
             self.set_status(f"Знайдено в базі: {n} · {t:.2f} с", "ok")
-        else:
-            self.has_matches = False
-            if res.get("ai_pending"):
+            return
+        self.has_matches = False
+        if res.get("ai_pending"):
+            self.ai_wait_frame = res["frame"]
+            if self.display_kind != "ai" or not auto:
                 self._render([])
                 self._show_empty("Не знайдено в базі.\nШІ аналізує знімок…", busy=True)
-                self.set_status(f"Немає в базі ({t:.2f} с) · питаю ШІ…", "busy")
-            elif res.get("ai_hint"):
+                self.display_kind = "wait"
+            self.set_status("Немає в базі · питаю ШІ…", "busy")
+        elif res.get("ai_hint"):
+            if not auto or self.display_kind == "none":
                 self._render([])
                 self._show_empty("Не знайдено в базі.\nДодайте API-ключ у налаштуваннях,\nщоб отримувати здогадку ШІ.")
-                self.set_status(f"Не знайдено · {t:.2f} с", "warn")
-            else:
-                if not res.get("auto"):
-                    self._render([])
-                    self._show_empty("На екрані не знайдено препаратів з бази.")
-                self.set_status(f"Не знайдено · {t:.2f} с", "warn")
+            self.set_status(f"Не знайдено · {t:.2f} с", "warn")
+        elif res.get("quiet"):
+            return
+        else:
+            if not auto:
+                self._render([])
+                self._show_empty("На екрані не знайдено препаратів з бази.")
+                self.display_kind = "none"
+            if not auto or self.display_kind in ("none", "wait"):
+                self.set_status(res.get("ai_note") or f"Не знайдено · {t:.2f} с", "warn")
+            elif res.get("ai_note"):
+                self.set_status(res["ai_note"], "warn")
 
     def on_ai(self, r: Dict) -> None:
-        if r.get("frame") != self.current_frame or self.has_matches:
+        if r.get("frame") != self.ai_wait_frame or self.has_matches:
             return
+        self.ai_wait_frame = None
         items = r.get("items", [])
+        src = "з кешу, без запиту" if r.get("cached") else f"{r.get('time', 0):.1f} с"
         if not items:
             self._render([])
             self._show_empty("ШІ не побачив препаратів на екрані.")
-            self.set_status(f"ШІ: нічого не знайдено · {r['time']:.1f} с", "warn")
+            self.display_kind = "none"
+            self.set_status(f"ШІ: нічого не знайдено · {src}", "warn")
             return
         self._render([("ai", it) for it in items])
-        self.set_status(f"Здогадка ШІ · {r['time']:.1f} с", "warn")
+        self.display_kind = "ai"
+        self.set_status(f"Здогадка ШІ · {src}", "warn")
 
     def on_ai_error(self, frame: int, msg: str) -> None:
-        if frame != self.current_frame or self.has_matches:
+        if frame != self.ai_wait_frame or self.has_matches:
             return
+        self.ai_wait_frame = None
         self._render([])
         self._show_empty("Не знайдено в базі.\n" + msg)
+        self.display_kind = "none"
         self.set_status("ШІ недоступний", "error")
+
+    def on_usage(self, calls: int, cost: float) -> None:
+        self.usage_lb.setText(f"За цей запуск: {calls} запит(ів) · ≈ ${cost:.3f}")
 
     # ---------------------------------------------------------- відмальовка
     def _clear(self) -> None:
@@ -1125,7 +1299,7 @@ class MainWindow(QWidget):
         bl.setContentsMargins(10, 60, 10, 10)
         if busy:
             icon = label("ШІ", "empty")
-            icon.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {AMBER}; letter-spacing: 1px;")
+            icon.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {AMBER}; letter-spacing: 1.5px;")
             icon.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             bl.addWidget(icon)
         t = label(text, "empty", wrap=True)
@@ -1161,6 +1335,22 @@ class MainWindow(QWidget):
     def set_status(self, text: str, level: str = "info") -> None:
         self.status_lb.setText(text)
         self.dot.set_level(level)
+
+    def paintEvent(self, e) -> None:
+        dpr = self.devicePixelRatioF()
+        key = (self.width(), self.height(), dpr, self.s["bg_preset"], self.s["bg_custom"], self.s["bg_pattern"])
+        if getattr(self, "_bg_key", None) != key:
+            self._bg = glass.make_background(self.width(), self.height(), dpr, self.s["bg_preset"],
+                                             self.s["bg_custom"], self.s["bg_pattern"])
+            self._bg_key = key
+        p = QPainter(self)
+        if self._translucent:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            p.setOpacity(self._bg_opacity())
+        p.drawPixmap(0, 0, self._bg)
+        p.end()
 
     def _shutdown(self) -> None:
         self.timer.stop()

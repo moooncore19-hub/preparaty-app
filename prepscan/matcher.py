@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 
 INDEX_VERSION = 3
 REF_MAX_SIDE = 800          # розмір еталонних зображень для індексу
@@ -23,6 +24,17 @@ QUERY_MAX_SIDE = 3200       # скріншот зменшується до ць�
 RATIO = 0.8                 # тест Лоу (з найближчим сусідом з ІНШОГО зображення)
 MIN_VOTES = 6
 MIN_INLIERS = 10
+
+
+_POOL_SIZE = max(1, min(8, (os.cpu_count() or 2)))
+_POOL: Optional[ThreadPoolExecutor] = None
+
+
+def _pool() -> ThreadPoolExecutor:
+    global _POOL
+    if _POOL is None:
+        _POOL = ThreadPoolExecutor(_POOL_SIZE, thread_name_prefix="knn")
+    return _POOL
 
 
 @dataclass
@@ -169,10 +181,20 @@ class Matcher:
 
     def _set_index(self, idx: _Index) -> None:
         self._idx = idx
-        flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=48))
-        flann.add([idx.desc])
-        flann.train()
-        self._flann = flann
+        # cv2.flann.Index відпускає GIL під час пошуку -> можна шукати паралельно шматками
+        self._flann = cv2.flann.Index(np.ascontiguousarray(idx.desc, np.float32),
+                                      dict(algorithm=1, trees=4))
+
+    def _knn(self, q: np.ndarray, k: int = 5) -> Tuple[np.ndarray, np.ndarray]:
+        """Повертає (індекси, квадрати відстаней) форми (N, k)."""
+        params = dict(checks=48)
+        n = len(q)
+        workers = _POOL_SIZE if n >= 4000 else 1
+        if workers <= 1:
+            return self._flann.knnSearch(q, k, params=params)
+        parts = np.array_split(q, workers)
+        res = list(_pool().map(lambda c: self._flann.knnSearch(c, k, params=params), parts))
+        return np.vstack([r[0] for r in res]), np.vstack([r[1] for r in res])
 
     # ------------------------------------------------------------------ пошук
     def find(self, screen_bgr: np.ndarray, mask_rects: Sequence[Tuple[int, int, int, int]] = (),
@@ -192,23 +214,23 @@ class Matcher:
             stats["time"] = time.perf_counter() - t0
             return [], stats
         qpts = np.array([kp.pt for kp in kps], np.float32) / s
-        knn = self._flann.knnMatch(d.astype(np.float32), k=5)
+        nn_idx, nn_d = self._knn(np.ascontiguousarray(d, np.float32), 5)
         idx = self._idx
         owner = idx.owner
+        valid = nn_idx[:, 0] >= 0
+        nn_idx, nn_d = nn_idx[valid], nn_d[valid]
+        qids = np.nonzero(valid)[0]
+        own = owner[np.clip(nn_idx, 0, len(owner) - 1)]
+        o1 = own[:, 0]
+        other = (own != o1[:, None]) & (nn_idx >= 0)
+        has_other = other.any(axis=1)
+        first_other = np.argmax(other, axis=1)
+        d2 = nn_d[np.arange(len(nn_d)), first_other]
+        # тест Лоу на квадратах відстаней: d1 < RATIO^2 * d2 (сусід з ІНШОГО зображення)
+        keep = ~has_other | (nn_d[:, 0] < (RATIO * RATIO) * d2)
         cand: Dict[int, List[Tuple[int, int]]] = {}
-        for qi, ms in enumerate(knn):
-            if not ms:
-                continue
-            best = ms[0]
-            o1 = owner[best.trainIdx]
-            d2 = None
-            for m in ms[1:]:
-                if owner[m.trainIdx] != o1:
-                    d2 = m.distance
-                    break
-            if d2 is not None and best.distance >= RATIO * d2:
-                continue
-            cand.setdefault(int(o1), []).append((qi, best.trainIdx))
+        for qi, ti, oj in zip(qids[keep].tolist(), nn_idx[keep, 0].tolist(), o1[keep].tolist()):
+            cand.setdefault(oj, []).append((qi, ti))
         ranked = sorted(cand.items(), key=lambda kv: -len(kv[1]))[:12]
         results: List[Match] = []
         for j, pairs in ranked:

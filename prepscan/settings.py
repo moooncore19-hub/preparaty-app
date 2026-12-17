@@ -21,6 +21,12 @@ DEFAULTS: Dict[str, Any] = {
     "model": "claude-sonnet-5-5",
     "min_inliers": 10,
     "check_updates": True,
+    "small_rescan_sec": 5,       # авто: повторний пошук при дрібних змінах не частіше ніж раз на N с (0 = щоразу)
+    "bg_preset": "graphite",     # колір фону
+    "bg_custom": "#1B2333",      # свій колір фону
+    "bg_pattern": "blobs",       # blobs | dots | lines | grid | none
+    "bg_transparency": 0,        # 0..100 %, > 0 — справжнє розмиття під вікном
+    "idle_pause_min": 10,        # пауза ШІ в авто-режимі після N хв бездіяльності (0 = ніколи)
 }
 
 

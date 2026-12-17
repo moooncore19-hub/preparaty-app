@@ -122,4 +122,21 @@ def guess(img_bgr: np.ndarray, api_key: str, model: str, catalog: str,
         items = _parse(text)
     except Exception:
         raise RuntimeError("ШІ повернув відповідь у неочікуваному форматі.")
-    return {"items": items, "time": time.perf_counter() - t0}
+    u = resp.get("usage") or {}
+    return {"items": items, "time": time.perf_counter() - t0, "cost": cost_usd(model, u)}
+
+
+# Ціни $ за 1 млн токенів: (вхід, вихід, запис у кеш 5 хв, читання з кешу).
+# Джерело: сторінка цін Anthropic (грудень 2026). Для невідомої моделі — як Sonnet.
+PRICES = {
+    "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
+    "claude-sonnet-5-5": (2.00, 10.00, 2.50, 0.10),
+    "claude-opus-5-5": (4.00, 20.00, 5.00, 0.40),
+}
+
+
+def cost_usd(model: str, usage: Dict) -> float:
+    pin, pout, pcw, pcr = PRICES.get(model, PRICES["claude-sonnet-5-5"])
+    g = lambda k: int(usage.get(k) or 0)  # noqa: E731
+    return (g("input_tokens") * pin + g("output_tokens") * pout
+            + g("cache_creation_input_tokens") * pcw + g("cache_read_input_tokens") * pcr) / 1e6
