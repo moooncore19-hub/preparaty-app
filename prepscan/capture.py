@@ -124,3 +124,18 @@ def request_screen_permission() -> None:
 def open_privacy_settings() -> None:
     if sys.platform == "darwin":
         subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"])
+
+
+BUNDLE_ID = "ua.prepscanner.app"
+
+
+def reset_screen_permission() -> bool:
+    """Скидає запис TCC «Запис екрана» для цієї програми (лише для зібраного .app)."""
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return False
+    try:
+        r = subprocess.run(["/usr/bin/tccutil", "reset", "ScreenCapture", BUNDLE_ID],
+                           capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False

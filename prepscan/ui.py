@@ -512,12 +512,22 @@ class MainWindow(QWidget):
         bl.setContentsMargins(14, 12, 14, 12)
         bl.setSpacing(8)
         bl.addWidget(label("Потрібен дозвіл «Запис екрана»", "cardtitle"))
-        bl.addWidget(label("Системні параметри → Приватність і безпека → Запис екрана і системного аудіо. "
-                           "Увімкніть для цієї програми (або Термінала), потім перезапустіть її.",
-                           "muted", wrap=True))
-        bb = QPushButton("Відкрити налаштування")
-        bb.clicked.connect(self._ask_permission)
-        bl.addWidget(bb, 0, Qt.AlignmentFlag.AlignLeft)
+        bl.addWidget(label("Без нього macOS показує програмі лише шпалери, тому сканування вимкнене. "
+                           "Натисніть «Надати дозвіл», увімкніть «Препарати» у списку «Запис екрана», "
+                           "потім — «Перезапустити».", "muted", wrap=True))
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        bb = QPushButton("Надати дозвіл")
+        bb.setObjectName("Primary")
+        bb.setStyleSheet("padding: 7px 14px; font-size: 13px; border-radius: 9px;")
+        bb.setCursor(Qt.CursorShape.PointingHandCursor)
+        bb.clicked.connect(self._fix_permission)
+        br2 = QPushButton("Перезапустити")
+        br2.clicked.connect(self.restart_app)
+        brow.addWidget(bb)
+        brow.addWidget(br2)
+        brow.addStretch(1)
+        bl.addLayout(brow)
         self.banner.hide()
         lay.addWidget(self.banner)
 
@@ -731,7 +741,7 @@ class MainWindow(QWidget):
         # --- дозволи
         g = group("Дозволи macOS")
         pb = QPushButton("Запис екрана…")
-        pb.clicked.connect(self._ask_permission)
+        pb.clicked.connect(self._fix_permission)
         row(g, "Запис екрана", pb, "Потрібен для знімків. Після надання — перезапуск програми")
         lay.addStretch(1)
         lay.addWidget(label("Ознаки препаратів у базі складено за класичними морфологічними "
@@ -767,6 +777,24 @@ class MainWindow(QWidget):
     def _ask_permission(self) -> None:
         capture.request_screen_permission()
         capture.open_privacy_settings()
+
+    def _fix_permission(self) -> None:
+        """Скидає старий (зламаний) запис дозволу і просить заново — лікує ситуацію,
+        коли перемикач у налаштуваннях увімкнений, але дозволу фактично немає."""
+        capture.reset_screen_permission()
+        capture.request_screen_permission()
+        QTimer.singleShot(400, capture.open_privacy_settings)
+        self.set_status("Увімкніть «Препарати» у списку і натисніть «Перезапустити»", "warn")
+
+    def restart_app(self) -> None:
+        self._shutdown()
+        app = updater.app_bundle_path()
+        if app:
+            subprocess.Popen(["/bin/sh", "-c", f'sleep 1; /usr/bin/open -n "{app}"'],
+                             start_new_session=True)
+            QApplication.quit()
+        else:
+            updater.restart_source()
 
     def capture_rect(self):
         screens = QGuiApplication.screens()
@@ -972,6 +1000,11 @@ class MainWindow(QWidget):
         if not self.ready or self.busy:
             return
         if self.hk_btn.recording:
+            return
+        if not capture.has_screen_permission():
+            self.banner.show()
+            if not auto:
+                self.set_status("Немає дозволу «Запис екрана» — див. банер вище", "error")
             return
         self.busy = True
         if not auto:

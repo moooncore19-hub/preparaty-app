@@ -55,19 +55,50 @@ jobs:
         run: |
           HOME="$RUNNER_TEMP/home" ./dist/Preparaty.app/Contents/MacOS/Preparaty --selftest
 
+      - name: Підпис
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PW: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          rm -rf dmg && mkdir dmg
+          ditto dist/Preparaty.app "dmg/Препарати.app"
+          APP="dmg/Препарати.app"
+          SIGNED=0
+          if [ -n "$CERT_P12" ]; then
+            KC="$RUNNER_TEMP/sign.keychain-db"
+            KCPW="$(uuidgen)"
+            security create-keychain -p "$KCPW" "$KC"
+            security set-keychain-settings -lut 21600 "$KC"
+            security unlock-keychain -p "$KCPW" "$KC"
+            printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cs.p12"
+            if security import "$RUNNER_TEMP/cs.p12" -k "$KC" -P "$CERT_PW" -T /usr/bin/codesign -f pkcs12; then
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+              security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+              ID=$(security find-certificate -c "Preparaty Code Signing" -Z "$KC" | awk '/SHA-1 hash/{print $NF}' | head -1)
+              echo "сертифікат: $ID"
+              if [ -n "$ID" ] && codesign --force --deep --keychain "$KC" --sign "$ID" "$APP"; then
+                SIGNED=1
+              fi
+            fi
+            rm -f "$RUNNER_TEMP/cs.p12"
+          fi
+          if [ "$SIGNED" != 1 ]; then
+            echo "::warning::Постійний підпис не застосовано — підписую ad-hoc (дозвіл «Запис екрана» доведеться давати після оновлення)"
+            codesign --force --deep --sign - "$APP" || true
+          fi
+          codesign --verify --deep --strict "$APP" && echo "підпис валідний" || echo "::warning::перевірка підпису не пройшла"
+          codesign -dr - "$APP" 2>&1 | tail -2
+          HOME="$RUNNER_TEMP/home2" "$APP/Contents/MacOS/Preparaty" --selftest
+
       - name: DMG
         run: |
           set -e
           V="${{ steps.ver.outputs.version }}"; A="${{ steps.ver.outputs.arch }}"
-          rm -rf dmg && mkdir dmg
-          ditto dist/Preparaty.app "dmg/Препарати.app"
-          codesign --force --deep --sign - "dmg/Препарати.app" || echo "::warning::codesign не вдався, лишаю підпис PyInstaller"
-          codesign --verify --deep --strict "dmg/Препарати.app" || echo "::warning::перевірка підпису не пройшла"
           ln -s /Applications dmg/Applications
           hdiutil create -volname "Препарати" -srcfolder dmg -ov -fs HFS+ -format UDZO "Preparaty-$V-$A.dmg"
           ls -lh *.dmg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dmg-${{ steps.ver.outputs.arch }}
           path: "*.dmg"
@@ -80,7 +111,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: out
           pattern: dmg-*
