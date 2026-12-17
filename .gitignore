@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+dmg/
+__pycache__/
+*.pyc
+.DS_Store
+data/index.npz
+prepscan/_build_info.py
+*.dmg

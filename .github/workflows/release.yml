@@ -1,0 +1,103 @@
+# Збирає DMG для Apple Silicon та Intel і публікує реліз, коли пушиться тег vX.Y.Z.
+name: Реліз
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версія (напр. 1.2.0) — для ручного запуску"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15         # Apple Silicon (arm64)
+          - runner: macos-15-intel   # Intel (x86_64)
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Версія
+        id: ver
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then V="${{ github.event.inputs.version }}"; else V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Залежності
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.10"
+
+      - name: Підготовка (версія, репозиторій оновлень, готовий індекс)
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: |
+          python tools/write_build_info.py "${{ steps.ver.outputs.version }}" "$GITHUB_REPOSITORY"
+          python tools/build_index.py
+
+      - name: Збірка .app
+        run: pyinstaller --noconfirm Preparaty.spec
+
+      - name: Перевірка зібраної програми
+        run: |
+          HOME="$RUNNER_TEMP/home" ./dist/Preparaty.app/Contents/MacOS/Preparaty --selftest
+
+      - name: DMG
+        run: |
+          set -e
+          V="${{ steps.ver.outputs.version }}"; A="${{ steps.ver.outputs.arch }}"
+          rm -rf dmg && mkdir dmg
+          ditto dist/Preparaty.app "dmg/Препарати.app"
+          codesign --force --deep --sign - "dmg/Препарати.app" || echo "::warning::codesign не вдався, лишаю підпис PyInstaller"
+          codesign --verify --deep --strict "dmg/Препарати.app" || echo "::warning::перевірка підпису не пройшла"
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Препарати" -srcfolder dmg -ov -fs HFS+ -format UDZO "Preparaty-$V-$A.dmg"
+          ls -lh *.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ steps.ver.outputs.arch }}
+          path: "*.dmg"
+
+  release:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: dmg-*
+          merge-multiple: true
+      - name: Публікація релізу
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ls -lh out
+          ls out/*.dmg >/dev/null
+          if [ -n "${{ github.event.inputs.version }}" ]; then TAG="v${{ github.event.inputs.version }}"; else TAG="$GITHUB_REF_NAME"; fi
+          git fetch --force --tags
+          NOTES="$(git for-each-ref "refs/tags/$TAG" --format='%(contents)' | sed '/-----BEGIN/,$d')"
+          [ -n "$NOTES" ] || NOTES="Оновлення $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.dmg --clobber
+          else
+            gh release create "$TAG" out/*.dmg --title "Препарати $TAG" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
