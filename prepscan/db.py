@@ -55,7 +55,7 @@ class Database:
 def parse_docx(path: str, out_dir: str, old: Optional[Database] = None) -> int:
     """Розбирає DOCX у out_dir/db.json + out_dir/images. Повертає кількість препаратів.
 
-    Ознаки (features) переносяться зі старої бази за номером і назвою або за назвою.
+    Ознаки, описи з презентації та додані з неї препарати/фото переносяться зі старої бази.
     """
     import docx  # python-docx
     from docx.oxml.ns import qn
@@ -143,20 +143,52 @@ def parse_docx(path: str, out_dir: str, old: Optional[Database] = None) -> int:
         else:
             seen[k] = 0
 
-    # перенос ознак
+    # перенос ознак, описів (з презентації) і доданих фото
     if old is not None:
+        def key(oe):
+            return _norm(oe.get("title_docx") or oe["title"])
         by_title: Dict[str, Dict] = {}
         for oe in old.entries:
-            by_title.setdefault(_norm(oe["title"]) + "|" + oe.get("tag", ""), oe)
-            by_title.setdefault(_norm(oe["title"]), oe)
+            if oe.get("src") == "pdf":
+                continue
+            by_title.setdefault(key(oe) + "|" + oe.get("tag", ""), oe)
+            by_title.setdefault(key(oe), oe)
+
+        def carry(e: Dict, oe: Dict) -> None:
+            e["features"] = oe.get("features", [])
+            for k in ("desc", "title_docx"):
+                if oe.get(k):
+                    e[k] = oe[k]
+            if oe.get("title_docx"):
+                e["title"] = oe["title"]
+                e["fields"] = dict(oe.get("fields", e["fields"]))
+            for im in oe.get("images", []):
+                if im.get("src") == "pdf" and os.path.exists(old.image_path(im["file"])):
+                    shutil.copy2(old.image_path(im["file"]), os.path.join(img_dir, im["file"]))
+                    e["images"].append(dict(im))
+
         for e in entries:
             oe = old.by_id.get(e["id"])
-            if oe and _norm(oe["title"]) == _norm(e["title"]):
-                e["features"] = oe.get("features", [])
+            if oe and oe.get("src") != "pdf" and key(oe) == _norm(e["title"]):
+                carry(e, oe)
                 continue
             oe = by_title.get(_norm(e["title"]) + "|" + e["tag"]) or by_title.get(_norm(e["title"]))
             if oe:
-                e["features"] = oe.get("features", [])
+                carry(e, oe)
+        # препарати, додані з презентації (у DOCX їх немає) — зберігаємо
+        ids = {e["id"] for e in entries}
+        nxt = max([int(re.match(r"\d+", i).group()) for i in ids if re.match(r"\d+", i)] + [0]) + 1
+        for oe in old.entries:
+            if oe.get("src") != "pdf":
+                continue
+            ne = json.loads(json.dumps(oe))
+            if ne["id"] in ids:
+                ne["id"] = str(nxt); ne["n"] = nxt; nxt += 1
+            ids.add(ne["id"])
+            for im in ne["images"]:
+                if os.path.exists(old.image_path(im["file"])):
+                    shutil.copy2(old.image_path(im["file"]), os.path.join(img_dir, im["file"]))
+            entries.append(ne)
 
     entries = [e for e in entries if e["images"]]
     if not entries:

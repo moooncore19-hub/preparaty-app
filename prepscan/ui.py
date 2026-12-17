@@ -60,6 +60,7 @@ QLabel[role="caps"] {{ color: {FAINT}; font-size: 10px; font-weight: 700; letter
 QLabel[role="cardtitle"] {{ font-size: 15px; font-weight: 650; }}
 QLabel[role="field"] {{ color: #D9DDE5; font-size: 12px; }}
 QLabel[role="feature"] {{ color: {TEXT}; font-size: 13px; }}
+QLabel[role="desc"] {{ color: #D9DDE5; font-size: 12px; }}
 QLabel[role="empty"] {{ color: {FAINT}; font-size: 13px; }}
 
 QPushButton {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP};
@@ -336,7 +337,7 @@ class ImageDialog(QDialog):
 # ------------------------------------------------------------------ картка результату
 class ResultCard(QFrame):
     def __init__(self, db: Database, *, entry: Optional[Dict] = None, match: Optional[Dict] = None,
-                 ai_item: Optional[Dict] = None, open_images=None) -> None:
+                 ai_item: Optional[Dict] = None, open_images=None, expand_desc: bool = True) -> None:
         super().__init__()
         self.setObjectName("Card")
         is_ai = ai_item is not None
@@ -410,6 +411,11 @@ class ResultCard(QFrame):
         if fl.count():
             lay.addLayout(fl)
 
+        desc = (entry or {}).get("desc") or []
+        if desc:
+            lay.addWidget(sep())
+            lay.addWidget(DescBlock(desc, expand_desc))
+
         if features:
             lay.addWidget(sep())
             lay.addWidget(label("ОЗНАКИ, ЗА ЯКИМИ ВИЗНАЧАЄТЬСЯ", "caps"))
@@ -443,6 +449,40 @@ class ResultCard(QFrame):
 
 def _esc(s: str) -> str:
     return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+class DescBlock(QWidget):
+    """Опис препарату (з презентації): розгортається/згортається кліком по заголовку."""
+
+    def __init__(self, desc: List, expanded: bool = True) -> None:
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.head = ClickableLabel()
+        self.head.setProperty("role", "caps")
+        self.head.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.head.setToolTip("Показати / сховати опис")
+        lay.addWidget(self.head)
+        self.body = QWidget()
+        bl = QVBoxLayout(self.body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(5)
+        for h, t in desc:
+            h, t = (h or "").strip(), (t or "").strip()
+            if h and not t:                      # підзаголовок групи (Макро/Мікро…)
+                bl.addWidget(label(_esc(h).upper(), "caps"))
+                continue
+            body = _esc(t).replace("\n", "<br>")
+            html = (f'<span style="color:{ACCENT}">{_esc(h)}:</span>&nbsp; {body}' if h else body)
+            bl.addWidget(label(html, "desc", wrap=True, select=True))
+        lay.addWidget(self.body)
+        self.head.clicked.connect(lambda: self.set_expanded(not self.body.isVisible()))
+        self.set_expanded(expanded)
+
+    def set_expanded(self, on: bool) -> None:
+        self.body.setVisible(on)
+        self.head.setText(("▾  " if on else "▸  ") + "ОПИС")
 
 
 # ------------------------------------------------------------------ головне вікно
@@ -1332,10 +1372,12 @@ class MainWindow(QWidget):
                 seen.add(it["entry_id"])
                 e = self.db.by_id.get(it["entry_id"])
                 if e:
-                    cards.append(ResultCard(self.db, entry=e, match=it, open_images=self.open_images))
+                    cards.append(ResultCard(self.db, entry=e, match=it, open_images=self.open_images,
+                                            expand_desc=not cards))
             else:
                 e = self.db.by_id.get(it.get("db_n") or "") if it.get("db_n") else None
-                cards.append(ResultCard(self.db, entry=e, ai_item=it, open_images=self.open_images))
+                cards.append(ResultCard(self.db, entry=e, ai_item=it, open_images=self.open_images,
+                                        expand_desc=not cards))
         for i, c in enumerate(cards):
             self.rl.insertWidget(i, c)
         self.scroll.verticalScrollBar().setValue(0)
