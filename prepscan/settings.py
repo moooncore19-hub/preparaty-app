@@ -17,6 +17,7 @@ DEFAULTS: Dict[str, Any] = {
     "on_top": True,
     "ai_enabled": True,
     "ai_in_auto": True,
+    "ai_deep": True,             # ШІ «думає» перед відповіддю (точніше, повільніше)
     "api_key": "",
     "model": "claude-sonnet-5-5",
     "min_inliers": 10,

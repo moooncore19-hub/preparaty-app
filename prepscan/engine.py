@@ -154,12 +154,14 @@ class Engine(QObject):
         self.guard.mark_sent(sig)
         res["ai_pending"] = True
         threading.Thread(target=self._run_ai, daemon=True,
-                         args=(frame, img.copy(), sig, job["api_key"], job["model"])).start()
+                         args=(frame, img.copy(), sig, job["api_key"], job["model"],
+                               bool(job.get("ai_deep", True)))).start()
         return None
 
-    def _run_ai(self, frame: int, img: np.ndarray, sig: np.ndarray, key: str, model: str) -> None:
+    def _run_ai(self, frame: int, img: np.ndarray, sig: np.ndarray, key: str, model: str,
+                deep: bool = True) -> None:
         try:
-            r = ai.guess(img, key, model, self._catalog)
+            r = ai.guess(img, key, model, self._catalog, deep=deep)
             self.guard.add_cost(r.get("cost", 0.0))
             self.guard.store(sig, {"items": r.get("items", [])})
             r["frame"] = frame

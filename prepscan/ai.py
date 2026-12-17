@@ -20,12 +20,22 @@ MODELS = [
     ("claude-opus-5-5", "Opus 5.5 — найточніша, повільніша"),
 ]
 
-SYSTEM_TMPL = """Ти — досвідчений патоморфолог і викладач. Тобі дають знімок екрана, на якому є одне або кілька зображень патоморфологічних препаратів (мікропрепарати H&E та спецзабарвлення, макропрепарати, клінічні фото, ІГХ, електронограми). Інтерфейс сайту, текст і кнопки ігноруй.
+SYSTEM_TMPL = """Ти — досвідчений патоморфолог і викладач патоморфології. Тобі дають:
+  1) збільшений фрагмент екрана з препаратом (якщо його вдалося виділити);
+  2) увесь екран для контексту — на ньому можуть бути підпис до фото, назва теми чи номер слайда.
+Інтерфейс програм (Zoom, браузер, PDF), кнопки й обличчя людей ігноруй.
 
-Для КОЖНОГО препарату на екрані визнач діагноз і поясни, за якими ознаками. Якщо препарат відповідає позиції зі списку бази нижче — вкажи її номер у полі "db_n", інакше null. Обирай номер лише за реальної відповідності.
+Для КОЖНОГО препарату працюй строго покроково:
+1. Тип зображення: мікропрепарат (яке забарвлення: H&E, Судан, ШИК, трихром, конго-червоний…), макропрепарат, клінічне фото, ІГХ чи електронограма.
+2. ОРГАН або тканина — лише за конкретними структурами, а не за кольором. Приклади: печінка — часточки, балки гепатоцитів, портальні тріади, на макро — форма частки, гладка капсула, перерізані судини й жовчні протоки; серце — кардіоміоцити, на макро — шлуночки, клапани, сосочкові м'язи; нирка — клубочки, канальці, на макро — кора/мозкова речовина, миска; легеня — альвеоли, бронхи; матка — міометрій, ендометрій, на макро — порожнина й шийка.
+3. Патологічні зміни, які реально видно (колір, консистенція, вогнища, клітини, відкладення).
+4. Діагноз + 1–2 найближчі альтернативи.
+5. Список бази нижче — лише довідка. Вкажи номер у "db_n" тільки якщо діагноз ТОЧНО збігається з позицією (той самий орган і той самий процес); інакше null. Ніколи не підганяй відповідь під список.
+Якщо на екрані є підпис із назвою препарату, що стосується саме цього зображення, — він має пріоритет над твоїм висновком.
+Будь чесним щодо впевненості: нечітке або неоднозначне зображення — confidence не більше 0.5.
 
-Відповідай ТІЛЬКИ валідним JSON без markdown, українською:
-{"items":[{"name":"діагноз/назва препарату","db_n":12,"confidence":0.0-1.0,"type":"МІКРОПРЕПАРАТ|МАКРОПРЕПАРАТ|ІГХ|ЕЛЕКТРОНОГРАМА|КЛІНІЧНЕ ФОТО","organ":"орган","process":"патологічний процес (коротко)","stain":"забарвлення або «не фарбується»","features":["ознака 1","ознака 2","ознака 3"]}]}
+Відповідай ТІЛЬКИ валідним JSON без markdown, українською, саме в такому порядку полів:
+{"items":[{"type":"МІКРОПРЕПАРАТ|МАКРОПРЕПАРАТ|ІГХ|ЕЛЕКТРОНОГРАМА|КЛІНІЧНЕ ФОТО","stain":"забарвлення або «не фарбується»","organ":"орган","observations":["що конкретно видно 1","2","3"],"name":"діагноз","differential":["альтернатива 1","альтернатива 2"],"process":"патологічний процес (коротко)","features":["ознака, за якою визначається 1","2","3"],"db_n":null,"confidence":0.0}]}
 Якщо препаратів на екрані немає — {"items":[]}.
 
 Список препаратів бази (номер. назва [тип]):
@@ -42,6 +52,41 @@ def _ssl_ctx() -> ssl.SSLContext:
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:
         return ssl.create_default_context()
+
+
+def find_specimen(img_bgr: np.ndarray) -> Optional[np.ndarray]:
+    """Вирізає з екрана найбільшу кольорову «фото»-область (препарат), без інтерфейсу.
+    Повертає фрагмент або None, якщо надійно знайти не вдалося."""
+    h, w = img_bgr.shape[:2]
+    s = min(1.0, 960.0 / max(h, w))
+    small = cv2.resize(img_bgr, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    block = 12
+    by, bx = small.shape[0] // block, small.shape[1] // block
+    if by < 6 or bx < 6:
+        return None
+    for sat_th in (35, 18):                    # спершу яскраві, потім бліді препарати
+        col = ((hsv[..., 1] > sat_th) & (hsv[..., 2] > 40)).astype(np.float32)
+        frac = col[:by * block, :bx * block].reshape(by, block, bx, block).mean(axis=(1, 3))
+        m = (frac > 0.5).astype(np.uint8)
+        k = np.ones((3, 3), np.uint8)
+        m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_CLOSE, k), cv2.MORPH_OPEN, k)
+        n, _lab, st, _c = cv2.connectedComponentsWithStats(m, 8)
+        if n <= 1:
+            continue
+        i = 1 + int(np.argmax(st[1:, 4]))
+        x, y, ww, hh, area = (int(v) for v in st[i])
+        if area < 0.03 * by * bx or area > 0.9 * by * bx:
+            continue
+        f = block / s
+        x0, y0, x1, y1 = x * f, y * f, (x + ww) * f, (y + hh) * f
+        pad = 0.04 * max(x1 - x0, y1 - y0)
+        x0, y0 = int(max(0, x0 - pad)), int(max(0, y0 - pad))
+        x1, y1 = int(min(w, x1 + pad)), int(min(h, y1 + pad))
+        if x1 - x0 < 120 or y1 - y0 < 120:
+            continue
+        return img_bgr[y0:y1, x0:x1]
+    return None
 
 
 def _encode(img_bgr: np.ndarray, max_side: int = 1568) -> str:
@@ -75,39 +120,88 @@ def _parse(text: str) -> List[Dict]:
             "process": str(it.get("process", "") or ""),
             "stain": str(it.get("stain", "") or ""),
             "features": [str(f) for f in (it.get("features") or []) if str(f).strip()],
+            "observations": [str(f) for f in (it.get("observations") or []) if str(f).strip()],
+            "differential": [str(f) for f in (it.get("differential") or []) if str(f).strip()],
         })
     return out
 
 
+_THINKING_OK = True     # вимикається, якщо API не прийме параметр thinking
+
+
 def guess(img_bgr: np.ndarray, api_key: str, model: str, catalog: str,
-          timeout: float = 25.0) -> Dict:
-    """Повертає {"items": [...], "time": сек}. Кидає RuntimeError з українським текстом."""
+          timeout: float = 60.0, deep: bool = True) -> Dict:
+    """Повертає {"items": [...], "time": сек, "cost": $}. Кидає RuntimeError з українським текстом."""
+    global _THINKING_OK
     if not api_key:
         raise RuntimeError("Не вказано API-ключ Anthropic (Налаштування → ШІ-здогадка).")
     t0 = time.perf_counter()
+    content = []
+    crop = find_specimen(img_bgr)
+    if crop is not None:
+        content.append({"type": "text", "text": "Фрагмент 1 — збільшений препарат:"})
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": _encode(crop, 1568)}})
+        content.append({"type": "text", "text": "Фрагмент 2 — увесь екран (контекст і підписи):"})
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": _encode(img_bgr, 1280)}})
+    else:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": _encode(img_bgr, 1568)}})
+    content.append({"type": "text", "text": "Визнач препарат(и), працюючи покроково. Лише JSON."})
     body = {
         "model": model,
-        "max_tokens": 900,
+        "max_tokens": 1400,
         "system": [{"type": "text", "text": SYSTEM_TMPL.replace("{catalog}", catalog),
                     "cache_control": {"type": "ephemeral"}}],
-        "messages": [{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                         "data": _encode(img_bgr)}},
-            {"type": "text", "text": "Визнач препарати на цьому знімку екрана. Лише JSON."},
-        ]}],
+        "messages": [{"role": "user", "content": content}],
     }
+    use_thinking = deep and _THINKING_OK
+    if use_thinking:
+        body["thinking"] = {"type": "enabled", "budget_tokens": 2000}
+        body["max_tokens"] = 4000
+    try:
+        resp = _post(body, api_key, timeout)
+    except _BadRequest as e:
+        if not use_thinking:
+            raise RuntimeError(f"Помилка ШІ (400): {e}")
+        _THINKING_OK = False                 # модель/API не підтримує thinking — працюємо без нього
+        body.pop("thinking", None)
+        body["max_tokens"] = 1400
+        try:
+            resp = _post(body, api_key, timeout)
+        except _BadRequest as e2:
+            raise RuntimeError(f"Помилка ШІ (400): {e2}")
+    text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+    try:
+        items = _parse(text)
+    except Exception:
+        raise RuntimeError("ШІ повернув відповідь у неочікуваному форматі.")
+    u = resp.get("usage") or {}
+    return {"items": items, "time": time.perf_counter() - t0, "cost": cost_usd(model, u),
+            "cropped": crop is not None}
+
+
+class _BadRequest(Exception):
+    pass
+
+
+def _post(body: Dict, api_key: str, timeout: float) -> Dict:
+    model = body.get("model", "")
     req = urllib.request.Request(API_URL, data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"x-api-key": api_key.strip(),
                                           "anthropic-version": "2023-06-01",
                                           "content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
-            resp = json.loads(r.read().decode("utf-8"))
+            return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:
             msg = json.loads(e.read().decode("utf-8")).get("error", {}).get("message", "")
         except Exception:
             msg = ""
+        if e.code == 400:
+            raise _BadRequest(msg)
         if e.code == 401:
             raise RuntimeError("Невірний API-ключ Anthropic.")
         if e.code == 404:
@@ -117,13 +211,8 @@ def guess(img_bgr: np.ndarray, api_key: str, model: str, catalog: str,
         raise RuntimeError(f"Помилка ШІ ({e.code}): {msg}".strip())
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise RuntimeError(f"Немає з'єднання з ШІ: {getattr(e, 'reason', e)}")
-    text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
-    try:
-        items = _parse(text)
-    except Exception:
-        raise RuntimeError("ШІ повернув відповідь у неочікуваному форматі.")
-    u = resp.get("usage") or {}
-    return {"items": items, "time": time.perf_counter() - t0, "cost": cost_usd(model, u)}
+
+
 
 
 # Ціни $ за 1 млн токенів: (вхід, вихід, запис у кеш 5 хв, читання з кешу).

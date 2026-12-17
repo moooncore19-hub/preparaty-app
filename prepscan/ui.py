@@ -416,11 +416,19 @@ class ResultCard(QFrame):
             for ft in features:
                 lay.addWidget(label(f'<span style="color:{ACCENT}">•</span>&nbsp;&nbsp;{_esc(ft)}',
                                     "feature", wrap=True, select=True))
-        if is_ai and ai_item.get("features") and entry:
-            lay.addWidget(label("ЩО ПОБАЧИВ ШІ", "caps"))
-            for ft in ai_item["features"]:
-                lay.addWidget(label(f'<span style="color:{AMBER}">•</span>&nbsp;&nbsp;{_esc(ft)}',
-                                    "feature", wrap=True, select=True))
+        if is_ai:
+            seen = list(ai_item.get("observations") or [])
+            if entry:
+                seen += [f for f in ai_item.get("features") or [] if f not in seen]
+            if seen:
+                lay.addWidget(label("ЩО ПОБАЧИВ ШІ", "caps"))
+                for ft in seen:
+                    lay.addWidget(label(f'<span style="color:{AMBER}">•</span>&nbsp;&nbsp;{_esc(ft)}',
+                                        "feature", wrap=True, select=True))
+            alts = ai_item.get("differential") or []
+            if alts:
+                lay.addWidget(label("ТАКОЖ МОЖЛИВО", "caps"))
+                lay.addWidget(label(_esc(" · ".join(alts)), "field", wrap=True, select=True))
 
         foot = ""
         if match:
@@ -797,7 +805,10 @@ class MainWindow(QWidget):
         self.model_cb.setCurrentText(self.s["model"])
         self.model_cb.setFixedWidth(190)
         self.model_cb.currentTextChanged.connect(lambda t: self._set("model", t.strip()))
-        row(g, "Модель", self.model_cb, "Haiku — у ~20 разів дешевша, Sonnet — точніша")
+        self.deep_tg = Toggle(bool(self.s["ai_deep"]))
+        self.deep_tg.toggled.connect(lambda v: self._set("ai_deep", v))
+        row(g, "Ретельний аналіз", self.deep_tg, "ШІ спершу «думає» покроково — точніше, але на 3–8 с довше")
+        row(g, "Модель", self.model_cb, "Opus — найточніша, Sonnet — баланс, Haiku — дешева, але слабша в гістології")
         self.idle_cb = QComboBox()
         for mins, txt in ((5, "5 хв"), (10, "10 хв"), (30, "30 хв"), (0, "Ніколи")):
             self.idle_cb.addItem(txt, mins)
@@ -1197,7 +1208,7 @@ class MainWindow(QWidget):
                "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
                "model": self.s["model"], "idle_pause_min": self.s["idle_pause_min"],
-               "small_rescan_sec": self.s["small_rescan_sec"]}
+               "small_rescan_sec": self.s["small_rescan_sec"], "ai_deep": self.s["ai_deep"]}
         self._scan(job)
 
     def on_result(self, res: Dict) -> None:
@@ -1287,6 +1298,7 @@ class MainWindow(QWidget):
             it = self.rl.takeAt(0)
             w = it.widget()
             if w:
+                w.hide()                 # одразу ховаємо: картки напівпрозорі, старе не має просвічувати
                 w.deleteLater()
 
     def _show_empty(self, text: str = "", busy: bool = False) -> None:
