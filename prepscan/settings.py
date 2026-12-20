@@ -27,7 +27,8 @@ DEFAULTS: Dict[str, Any] = {
     "bg_custom": "#1B2333",      # свій колір фону
     "bg_pattern": "blobs",       # blobs | dots | lines | grid | none
     "bg_transparency": 0,        # 0..100 %, > 0 — справжнє розмиття під вікном
-    "idle_pause_min": 10,        # пауза ШІ в авто-режимі після N хв бездіяльності (0 = ніколи)
+    "idle_pause_min": 10,
+    "tab": "preps",              # preps | questions        # пауза ШІ в авто-режимі після N хв бездіяльності (0 = ніколи)
 }
 
 

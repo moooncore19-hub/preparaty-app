@@ -8,11 +8,26 @@ ROOT = os.path.abspath(SPECPATH)  # noqa: F821
 with open(os.path.join(ROOT, "prepscan", "version.py"), encoding="utf-8") as f:
     VERSION = re.search(r'"([^"]+)"', f.read()).group(1)
 
+from PyInstaller.utils.hooks import collect_submodules  # noqa: E402
+
+HIDDEN = ["prepscan._build_info", "certifi"]
+if sys.platform == "darwin":
+    for mod in ("objc", "Foundation", "CoreFoundation", "Quartz", "CoreML", "Vision"):
+        try:
+            HIDDEN += collect_submodules(mod)
+        except Exception:
+            pass
+elif sys.platform == "win32":
+    try:
+        HIDDEN += collect_submodules("winrt")
+    except Exception:
+        pass
+
 a = Analysis(  # noqa: F821
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
     datas=[(os.path.join(ROOT, "data"), "data")],
-    hiddenimports=["prepscan._build_info", "certifi"],
+    hiddenimports=HIDDEN,
     excludes=["tkinter", "matplotlib", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
               "PySide6.QtQml", "PySide6.QtQuick", "PySide6.Qt3DCore", "PySide6.QtMultimedia"],
     noarchive=False,

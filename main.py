@@ -26,8 +26,33 @@ def selftest() -> int:
     res, st = m.find(scr)
     ok = bool(res) and res[0].image_id == f
     from prepscan import updater
+
+    # вкладка «Питання»: база питань і пошук за текстом
+    from prepscan.questions import load_bank
+    bank = load_bank(bundled_data_dir())
+    q_ok = False
+    if bank is not None:
+        it = next(x for x in bank.items if x.sub)
+        r = bank.match(["Zoom Meeting", f"{it.number}. {it.text}", "Чат"])
+        q_ok = bool(r) and r[0]["qid"] == it.qid
+    ok = ok and q_ok
+
+    # розпізнавання тексту — лише звіт, на результат не впливає
+    ocr_line = ""
+    try:
+        from prepscan import ocr
+        st_o = ocr.status()
+        img = np.full((260, 1500, 3), 255, np.uint8)
+        cv2.putText(img, "Classification of hypoxia by etiology", (30, 150), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.6, (20, 20, 20), 3, cv2.LINE_AA)
+        txt = " ".join(t for t, _ in ocr.recognize(img)) if ocr.usable() else ""
+        ocr_line = (f" ocr={st_o.get('backend')} cyr={st_o.get('cyrillic')} langs={','.join(st_o.get('langs') or [])[:80]}"
+                    f" read='{txt[:60]}' err={st_o.get('error') or '-'}")
+    except Exception as e:  # noqa: BLE001
+        ocr_line = f" ocr_exc={e!r}"[:200]
     line = (f"selftest v{__version__}: updates={updater.mode_text()} bundled_index={os.path.exists(bundled)} "
-            f"entries={len(db.entries)} match={ok} time={st.get('time', 0):.2f}s")
+            f"entries={len(db.entries)} match={ok} questions={len(bank.items) if bank else 0}/{q_ok} "
+            f"time={st.get('time', 0):.2f}s" + ocr_line)
     print(line)
     out = os.environ.get("PREP_SELFTEST_OUT")
     if out:   # у віконній збірці Windows немає консолі — пишемо у файл

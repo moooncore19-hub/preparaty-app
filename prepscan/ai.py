@@ -229,3 +229,80 @@ def cost_usd(model: str, usage: Dict) -> float:
     g = lambda k: int(usage.get(k) or 0)  # noqa: E731
     return (g("input_tokens") * pin + g("output_tokens") * pout
             + g("cache_creation_input_tokens") * pcw + g("cache_read_input_tokens") * pcr) / 1e6
+
+
+# ============================================================================ питання
+Q_SYSTEM_TMPL = """Ти — викладач патофізіології стоматологічного факультету. Студент показує тобі свій екран:
+або текст, розпізнаний з екрана (у ньому бувають помилки розпізнавання — «!», «/» чи «1» замість «і», латиниця замість схожих кириличних літер), або сам знімок екрана.
+
+Завдання: знайти на екрані навчальні питання (з патофізіології чи суміжних тем) — питання викладача, білета, тесту, повідомлення в чаті — і відповісти на них.
+Правила:
+- Інтерфейс програм (Zoom, браузер), імена людей, час, кнопки — ігноруй.
+- Якщо питання за змістом збігається з питанням з каталогу нижче — вкажи його id у "db" (напр. "1-13.2"; для питання цілком — "1-13"), а "answer" залиш порожнім.
+- Інакше дай стислу, але повну відповідь, яку можна сказати усно: 3–8 пунктів, кожен з нового рядка, починаючи з «- »; точні терміни, ключові слова можна виділити **так**. Українською.
+- Тест з варіантами відповідей: у "choice" — правильний варіант (літера і текст), у "answer" — 1–2 речення, чому саме він.
+- Питання, вже знайдені в базі (перелік дасть студент), не повторюй.
+- Якщо питань немає — {"items":[]}.
+
+Відповідай ТІЛЬКИ валідним JSON без markdown:
+{"items":[{"question":"формулювання питання (з виправленими помилками розпізнавання)","db":null,"choice":null,"answer":"- …\\n- …"}]}
+
+Каталог питань бази (id формулювання):
+{catalog}"""
+
+
+def _parse_q(text: str) -> List[Dict]:
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b < 0:
+        raise ValueError("no json")
+    data = json.loads(text[a:b + 1])
+    out = []
+    for it in (data.get("items", []) if isinstance(data, dict) else []):
+        if not isinstance(it, dict) or not str(it.get("question", "")).strip():
+            continue
+        db = it.get("db")
+        ch = it.get("choice")
+        out.append({"question": str(it.get("question", "")).strip(),
+                    "db": str(db).strip() if db not in (None, "", "null") else None,
+                    "choice": str(ch).strip() if ch not in (None, "", "null") else None,
+                    "answer": str(it.get("answer", "") or "").strip()})
+    return out
+
+
+def answer_questions(api_key: str, model: str, catalog: str, *, text: Optional[str] = None,
+                     img_bgr: Optional[np.ndarray] = None, known: Optional[List[str]] = None,
+                     timeout: float = 60.0) -> Dict:
+    """Відповіді ШІ на питання з екрана. text — розпізнаний текст (дешевше), або img_bgr — знімок.
+    Повертає {"items": [...], "time": сек, "cost": $}."""
+    if not api_key:
+        raise RuntimeError("Не вказано API-ключ Anthropic (Налаштування → ШІ).")
+    t0 = time.perf_counter()
+    content: List[Dict] = []
+    if text:
+        content.append({"type": "text", "text": "Текст з мого екрана:\n<<<\n" + text[:7000] + "\n>>>"})
+    if img_bgr is not None:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": _encode(img_bgr, 1800)}})
+    tail = "Знайди питання й відповідай. Лише JSON."
+    if known:
+        tail = "Уже знайдено в базі (не повторюй): " + ", ".join(known) + ". " + tail
+    content.append({"type": "text", "text": tail})
+    body = {
+        "model": model,
+        "max_tokens": 2200,
+        "system": [{"type": "text", "text": Q_SYSTEM_TMPL.replace("{catalog}", catalog),
+                    "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": content}],
+    }
+    try:
+        resp = _post(body, api_key, timeout)
+    except _BadRequest as e:
+        raise RuntimeError(f"Помилка ШІ (400): {e}")
+    out = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+    try:
+        items = _parse_q(out)
+    except Exception:
+        raise RuntimeError("ШІ повернув відповідь у неочікуваному форматі.")
+    return {"items": items, "time": time.perf_counter() - t0,
+            "cost": cost_usd(model, resp.get("usage") or {}), "mode": "text" if text else "image"}
