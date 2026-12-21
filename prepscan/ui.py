@@ -8,7 +8,7 @@ import sys
 import threading
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import (QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QThread, QTimer,
+from PySide6.QtCore import (QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QThread, QTimer,
                             QUrl, Property, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon,
                            QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut)
@@ -499,8 +499,11 @@ def _inline_md(t: str) -> str:
     return re.sub(r"(?<![\*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\*\w])", r"<i>\1</i>", t)
 
 
-def md_html(text: str) -> str:
-    """Спрощений markdown відповіді → HTML для QLabel: пункти, нумерація, жирний, таблиці."""
+def md_html(text: str, k: float = 1.0) -> str:
+    """Спрощений markdown відповіді → HTML для QLabel: пункти, нумерація, жирний, таблиці.
+    k — масштаб відступів (менший шрифт — менші відступи)."""
+    def px(v: float) -> int:
+        return max(1, int(round(v * k)))
     out: List[str] = []
     lines = (text or "").split("\n")
     i = 0
@@ -513,7 +516,7 @@ def md_html(text: str) -> str:
                 if not all(re.fullmatch(r":?-+:?", c) for c in cells):
                     rows.append(cells)
                 i += 1
-            html = ['<table cellspacing="0" cellpadding="4" style="margin:4px 0">']
+            html = [f'<table cellspacing="0" cellpadding="{px(4)}" style="margin:{px(4)}px 0">']
             for r, row in enumerate(rows):
                 tag = "th" if r == 0 else "td"
                 html.append("<tr>" + "".join(
@@ -526,81 +529,108 @@ def md_html(text: str) -> str:
         if m:
             lvl = 2 if len(m.group(1)) >= 2 else 1
             mark = m.group(2) if m.group(2)[0].isdigit() else ("•" if lvl == 1 else "◦")
-            ind = 16 * lvl
-            out.append(f'<p style="margin:0 0 3px {ind}px; text-indent:-12px">'
+            ind = px(16 * lvl)
+            out.append(f'<p style="margin:0 0 {px(3)}px {ind}px; text-indent:-{px(12)}px">'
                        f'<span style="color:{ACCENT}">{mark}</span>&nbsp;{_inline_md(m.group(3))}</p>')
         elif ln.strip():
-            out.append(f'<p style="margin:0 0 4px 0">{_inline_md(ln.strip())}</p>')
+            out.append(f'<p style="margin:0 0 {px(4)}px 0">{_inline_md(ln.strip())}</p>')
         i += 1
     return "".join(out)
 
 
-class Collapsible(QWidget):
-    def __init__(self, title: str, html: str, expanded: bool) -> None:
-        super().__init__()
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
-        self.title = title
-        self.head = ClickableLabel()
-        self.head.setProperty("role", "field")
-        self.head.setWordWrap(True)
-        self.head.setCursor(Qt.CursorShape.PointingHandCursor)
-        lay.addWidget(self.head)
-        self.body = label(html, "answer", wrap=True, select=True)
-        lay.addWidget(self.body)
-        self.head.clicked.connect(lambda: self.set_expanded(not self.body.isVisible()))
-        self.set_expanded(expanded)
-
-    def set_expanded(self, on: bool) -> None:
-        self.body.setVisible(on)
-        self.head.setText(f'<span style="color:{ACCENT}">{"▾" if on else "▸"}</span>&nbsp; <b>{_esc(self.title)}</b>')
-
-
 class QuestionCard(QFrame):
-    """Картка питання: з бази (kind="db"), впізнане ШІ в базі ("ai_db") або відповідь ШІ ("ai")."""
+    """Картка питання: з бази (kind="db"), впізнане ШІ в базі ("ai_db") або відповідь ШІ ("ai").
+    Усі підпитання завжди розгорнуті (нічого не треба натискати). set_px() змінює розмір шрифту
+    всієї картки — так головне вікно вміщає відповідь у свою висоту без прокрутки."""
+
+    BASE_PX = 13
 
     def __init__(self, *, item=None, ai_item: Optional[Dict] = None, kind: str = "db") -> None:
         super().__init__()
         self.setObjectName("Card")
         if kind == "ai":
             self.setProperty("kind", "ai")
+        self._px = 0
+        self._parts: List = []          # (віджет, роль, функція html(k) або None)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 12)
-        lay.setSpacing(8)
+        self._lay = lay
         chips = QHBoxLayout()
         chips.setSpacing(6)
         if item is not None:
-            chips.addWidget(chip(f"Ч.{item.part} · {item.number}", "accent"))
+            self._chip(chips, f"Ч.{item.part} · {item.number}", "accent")
             if item.sub:
-                chips.addWidget(chip(f'{item.sub["pts"]} б.'))
-            chips.addWidget(chip("● З бази" if kind == "db" else "ШІ впізнав · з бази", "green"))
+                self._chip(chips, f'{item.sub["pts"]} б.')
+            self._chip(chips, "● З бази" if kind == "db" else "ШІ впізнав · з бази", "green")
         else:
-            chips.addWidget(chip("ШІ", "amber"))
+            self._chip(chips, "ШІ", "amber")
         chips.addStretch(1)
         lay.addLayout(chips)
         if item is not None:
-            lay.addWidget(label(_esc(item.text), "qtitle", wrap=True, select=True))
+            self._add(_esc(item.text), "qtitle")
             if item.sub:
-                lay.addWidget(label(_esc(f'{item.parent["n"]}. {item.parent["title"]}'), "faint", wrap=True))
+                self._add(_esc(f'{item.parent["n"]}. {item.parent["title"]}'), "faint", select=False)
             lay.addWidget(sep())
             if item.sub:
-                lay.addWidget(label(md_html(item.sub["a"]), "answer", wrap=True, select=True))
+                self._add(None, "answer", md=item.sub["a"])
             else:
-                for k, sub in enumerate(item.parent["subs"]):
-                    lay.addWidget(Collapsible(f'{sub["n"]}. {sub["q"]} ({sub["pts"]} б.)', md_html(sub["a"]),
-                                              expanded=(k == 0)))
+                for sub in item.parent["subs"]:
+                    head = f'{sub["n"]}. {sub["q"]} ({sub["pts"]} б.)'
+                    self._add(None, "answer", md=sub["a"], head=head)
             if kind == "ai_db" and ai_item and ai_item.get("question"):
-                lay.addWidget(label("На екрані: " + _esc(ai_item["question"]), "faint", wrap=True))
+                self._add("На екрані: " + _esc(ai_item["question"]), "faint", select=False)
         else:
-            lay.addWidget(label(_esc(ai_item.get("question", "")), "qtitle", wrap=True, select=True))
+            self._add(_esc(ai_item.get("question", "")), "qtitle")
             lay.addWidget(sep())
             if ai_item.get("choice"):
-                lay.addWidget(label(f'<span style="color:{GREEN}">✓ Правильна відповідь:</span>&nbsp; '
-                                    f'<b>{_esc(ai_item["choice"])}</b>', "answer", wrap=True, select=True))
+                self._add(f'<span style="color:{GREEN}">✓ Правильна відповідь:</span>&nbsp; '
+                          f'<b>{_esc(ai_item["choice"])}</b>', "answer")
             if ai_item.get("answer"):
-                lay.addWidget(label(md_html(ai_item["answer"]), "answer", wrap=True, select=True))
-            lay.addWidget(label("Питання не з бази — відповідь ШІ, перевірте", "faint", wrap=True))
+                self._add(None, "answer", md=ai_item["answer"])
+            self._add("Питання не з бази — відповідь ШІ, перевірте", "faint", select=False)
+        self.set_px(self.BASE_PX)
+
+    def _chip(self, row: QHBoxLayout, text: str, tone: str = "") -> None:
+        c = chip(text, tone)
+        row.addWidget(c)
+        self._parts.append((c, "chip", None))
+
+    def _add(self, html: Optional[str], role: str, *, md: Optional[str] = None, head: Optional[str] = None,
+             select: bool = True) -> None:
+        if md is not None or head is not None:
+            def make(k: float, md=md, head=head) -> str:
+                h = ""
+                if head:
+                    h = (f'<p style="margin:0 0 {max(1, round(3 * k))}px 0; color:#FFFFFF">'
+                         f'<span style="color:{ACCENT}">▸</span>&nbsp;<b>{_esc(head)}</b></p>')
+                return h + md_html(md or "", k)
+            lb = label(make(1.0), role, wrap=True, select=select)
+            self._parts.append((lb, role, make))
+        else:
+            lb = label(html or "", role, wrap=True, select=select)
+            self._parts.append((lb, role, None))
+        self._lay.addWidget(lb)
+
+    def set_px(self, px: int) -> None:
+        """Розмір основного тексту відповіді в пікселях (решта — пропорційно)."""
+        px = int(px)
+        if px == self._px:
+            return
+        self._px = px
+        k = px / float(self.BASE_PX)
+        sizes = {"answer": px, "qtitle": px + 2, "faint": max(8, px - 2), "chip": max(8, min(11, px - 2))}
+        for w, role, make in self._parts:
+            w.setStyleSheet(f"font-size: {sizes[role]}px;")
+            if make is not None:
+                w.setText(make(k))
+        self._lay.setContentsMargins(max(9, round(16 * k)), max(7, round(14 * k)),
+                                     max(9, round(16 * k)), max(6, round(12 * k)))
+        self._lay.setSpacing(max(4, round(8 * k)))
+        # розкладка запам'ятовує висоту до наступного циклу подій — скидаємо, щоб висоту
+        # з новим шрифтом можна було порахувати одразу
+        for w, _role, _make in self._parts:
+            w.updateGeometry()
+        self._lay.invalidate()
+        self.updateGeometry()
 
 
 # ------------------------------------------------------------------ головне вікно
@@ -841,6 +871,13 @@ class MainWindow(QWidget):
         self.qscroll, self.qrl = self._make_results()
         self.res_stack.addWidget(self.scroll)
         self.res_stack.addWidget(self.qscroll)
+        # зміна розміру вікна — заново підбираємо шрифт відповіді, щоб вона вміщалася
+        self._q_fit_timer = QTimer(self)
+        self._q_fit_timer.setSingleShot(True)
+        self._q_fit_timer.setInterval(60)
+        self._q_fit_timer.timeout.connect(self._q_fit)
+        self._q_vp = self.qscroll.viewport()
+        self._q_vp.installEventFilter(self)
         lay.addWidget(self.res_stack, 1)
         self._show_empty()
         self._q_empty()
@@ -1034,6 +1071,19 @@ class MainWindow(QWidget):
         g.addWidget(label("Питання з бази відповідаються миттєво й безкоштовно. На інші питання відповідає "
                           "ШІ (ключ і модель — у розділі вище); у ШІ надсилається розпізнаний текст, "
                           "а якщо текст прочитати не вдалося — знімок.", "faint", wrap=True))
+        self.q_fit_tg = Toggle(bool(self.s["q_fit"]))
+        self.q_fit_tg.toggled.connect(lambda v: (self._set("q_fit", v), self._q_fit_reset()))
+        row(g, "Вміщати відповідь у вікно", self.q_fit_tg,
+            "Шрифт зменшується, щоб усе було видно без прокрутки й натискань")
+        self.q_min_cb = QComboBox()
+        for px in (8, 9, 10, 11, 12):
+            self.q_min_cb.addItem(f"{px} px", px)
+        self.q_min_cb.setCurrentIndex(max(0, self.q_min_cb.findData(int(self.s["q_min_font"]))))
+        self.q_min_cb.setFixedWidth(90)
+        self.q_min_cb.currentIndexChanged.connect(
+            lambda _i: (self._set("q_min_font", int(self.q_min_cb.currentData())), self._q_fit_reset()))
+        row(g, "Найменший шрифт", self.q_min_cb, "Не вміщається навіть так — з'явиться прокрутка")
+        g.addWidget(sep())
         self.q_install = QPushButton("Встановити розпізнавання кирилиці…")
         self.q_install.clicked.connect(self._q_install)
         self.q_install.hide()
@@ -1095,6 +1145,12 @@ class MainWindow(QWidget):
         from . import ocr
         st = ocr.status()
         self.q_install.setVisible(IS_WIN and not st.get("cyrillic"))
+
+    def _q_fit_reset(self) -> None:
+        for w in self._q_widgets:
+            if isinstance(w, QuestionCard):
+                w.set_px(QuestionCard.BASE_PX)
+        self._q_fit()
 
     def _q_check(self) -> None:
         self.q_check_btn.setEnabled(False)
@@ -1324,6 +1380,8 @@ class MainWindow(QWidget):
             self.s["tab"] = key
         self.tab_btns[key].setChecked(True)
         self.res_stack.setCurrentIndex(0 if key == "preps" else 1)
+        if key == "questions" and hasattr(self, "_q_fit_timer"):
+            self._q_fit_timer.start()
         self.sub.setText(self._sub[key])
         t, lv = self._status[key]
         self.status_lb.setText(t)
@@ -1732,8 +1790,55 @@ class MainWindow(QWidget):
             self.qrl.insertWidget(k, w)
             self._q_widgets.append(w)
         self._q_view = list(view)
+        self._q_fit()
         if keep == 0:
             self.qscroll.verticalScrollBar().setValue(0)
+
+    def _q_fit(self) -> None:
+        """Підбирає шрифт карток «Питання», щоб уся відповідь вміщалася у вікно без прокрутки
+        (від звичайного розміру до найменшого з налаштувань). Не вміщається й так — лишається
+        найменший шрифт і з'являється прокрутка."""
+        cards = [w for w in self._q_widgets if isinstance(w, QuestionCard)]
+        if not cards:
+            return
+        vp = self.qscroll.viewport()
+        sb = self.qscroll.verticalScrollBar()
+        width = vp.width() + (sb.width() if sb.isVisible() else 0)   # ширина без смуги прокрутки
+        height = vp.height()
+        if not self.res_stack.isVisible() or width < 120 or height < 120:
+            return                                                     # вікно ще не показане
+        base = QuestionCard.BASE_PX
+        lo = max(7, min(base, int(self.s["q_min_font"])))
+        sizes = list(range(base, lo - 1, -1)) if self.s["q_fit"] else [base]
+        content = self.qscroll.widget()
+        lay = content.layout()
+
+        def total_height() -> int:
+            h = lay.totalHeightForWidth(width)
+            if h < 0:                     # щойно створені віджети ще не готові — рахуємо самі
+                m = lay.contentsMargins()
+                inner = width - m.left() - m.right()
+                h = m.top() + m.bottom() + lay.spacing() * max(0, len(self._q_widgets) - 1)
+                for w in self._q_widgets:
+                    hw = w.heightForWidth(inner)
+                    h += hw if hw >= 0 else w.sizeHint().height()
+            return h
+
+        for c in cards:
+            c.ensurePolished()
+            for w, _r, _m in c._parts:
+                w.ensurePolished()
+        for px in sizes:
+            for c in cards:
+                c.set_px(px)
+            lay.invalidate()
+            if total_height() <= height - 6:
+                break
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        if ev.type() == QEvent.Type.Resize and obj is getattr(self, "_q_vp", None):
+            self._q_fit_timer.start()
+        return super().eventFilter(obj, ev)
 
     def _q_empty(self, text: str = "", busy: bool = False) -> None:
         if not text:
