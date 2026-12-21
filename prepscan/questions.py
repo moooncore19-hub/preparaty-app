@@ -1,6 +1,7 @@
 """База теоретичних питань і пошук їх у тексті з екрана (стійкий до помилок OCR)."""
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import math
@@ -354,6 +355,149 @@ class QuestionBank:
         return shown
 
 
+    def resolve(self, lines: Sequence[str]) -> Dict:
+        """Усе, що на екрані з бази, і що лишилося для ШІ.
+        {"found": збіги (як у match, with_hidden), "covered": рядки, що належать питанням з бази,
+         "rest": [текст питання не з бази, …]}.
+        Якщо питання вже впізнано (заголовок або хоч один його підпункт прочитано чисто), то інший рядок
+        з номером підпункту ЦЬОГО Ж питання — теж з бази, навіть коли прочитався з помилками."""
+        found = self.match(lines, with_hidden=True)
+        nums = [_lead(t) for t in lines]
+        covered: set = set()
+        for m in found:
+            covered |= set(range(m["line"], m["line"] + m["span"]))
+        parents: Dict[str, Optional[QItem]] = {}
+        clean: Dict[int, int] = {}             # скільки рядків кожного питання вже впізнано
+        for m in found:
+            k = id(self.by_id[m["qid"]].parent)
+            clean[k] = clean.get(k, 0) + 1
+        for m in found:
+            it = self.by_id[m["qid"]]
+            if m.get("edge") or (m["score"] < 0.9 and clean[id(it.parent)] < 2):
+                continue
+            if nums[m["line"]].split(".")[0] != str(it.parent["n"]):
+                continue                       # у документі своя нумерація — на номери не спираємось
+            k = str(it.parent["n"])
+            if k in parents and parents[k] is not None and parents[k].parent is not it.parent:
+                parents[k] = None              # питання з обох частин з одним номером — неоднозначно
+            elif k not in parents:
+                parents[k] = it
+        # хвіст перенесеного заголовка («19. … лейкоцитів при / запаленні») схожий на назву іншого питання —
+        # це не окреме питання
+        for m in list(found):
+            j = m["line"]
+            if (m["kind"] != "sub" and not nums[j] and j > 0 and parents.get(nums[j - 1]) is not None
+                    and parents[nums[j - 1]].parent is not self.by_id[m["qid"]].parent):
+                found.remove(m)
+        have = {m["qid"] for m in found}
+        extra = []
+        for i, t in enumerate(lines):
+            if i in covered or not nums[i]:
+                continue
+            head, _, tail = nums[i].partition(".")
+            ref = parents.get(head)
+            if ref is None:
+                continue
+            if not tail:
+                covered.add(i)                 # заголовок того самого питання
+                continue
+            it = next((x for x in self.items if x.sub and x.parent is ref.parent and x.number == nums[i]), None)
+            if it is None or self._other_words(t, it) or not _alike(t, it.text, ALIKE if clean[id(it.parent)] < 2 else ALIKE_SURE):
+                continue
+            covered.add(i)
+            if it.qid not in have:
+                have.add(it.qid)
+                extra.append({"qid": it.qid, "score": 0.5, "line": i, "span": 1, "weight": 0.0, "sim": 0.5,
+                              "kind": "sub", "loose": True})
+        # між впізнаними підпунктами одного питання пропущено один, а рядка з таким номером не прочитано —
+        # він теж на екрані
+        for ref in [x for x in parents.values() if x is not None]:
+            subs = [x for x in self.items if x.sub and x.parent is ref.parent]
+            on = [k for k, x in enumerate(subs) if x.qid in have]
+            for k in range(on[0], on[-1]) if len(on) >= 2 else ():
+                if subs[k].qid not in have and subs[k].number not in nums:
+                    line = next(m["line"] for m in found + extra if m["qid"] == subs[k - 1].qid)
+                    have.add(subs[k].qid)
+                    extra.append({"qid": subs[k].qid, "score": 0.5, "line": line, "span": 0, "weight": 0.0,
+                                  "sim": 0.5, "kind": "sub", "loose": True})
+        if extra:
+            # поруч із повністю показаним питанням окремі підпункти не потрібні; якщо ж їх видно на екрані —
+            # показуємо саме підпункти, а не заголовок
+            for m in found:
+                if m["kind"] != "sub" and any(self.by_id[e["qid"]].parent is self.by_id[m["qid"]].parent
+                                              for e in extra):
+                    m["hidden"] = True
+            found = sorted(found + extra, key=lambda r: r["line"])
+        # продовження питання, перенесене на наступний рядок
+        for m in found:
+            st = self.by_id[m["qid"]].st
+            for j in range(m["line"] + m["span"], min(len(lines), m["line"] + m["span"] + 2)):
+                ws = stems(lines[j])
+                if j in covered or nums[j] or not ws:
+                    break
+                if sum(any(_close(w, x) for x in st) for w in ws) * 2 < len(ws):
+                    break
+                covered.add(j)
+        return {"found": found, "covered": covered, "rest": self._rest(lines, nums, found, covered)}
+
+    def _other_words(self, line: str, it: QItem) -> bool:
+        """У рядку є правильно прочитаний термін бази, якого немає у формулюванні it, — отже, це інше питання,
+        а не помилка розпізнавання."""
+        return any(len(w) >= 3 and w in self.idf and not any(_close(w, x) for x in it.st) for w in stems(line))
+
+    def _rest(self, lines, nums, found, covered) -> List[str]:
+        """Питання екрана, яких немає в базі (рядки перенесеного питання — разом, тест — разом із варіантами)."""
+        ql = {i for i in question_lines(lines) if i not in covered}
+        mc = [i for i in mcq_lines(lines) if i not in covered]
+        groups: List[List[int]] = []
+        for i in mc:
+            if groups and i - groups[-1][-1] <= 1 and not (i in ql and len(groups[-1]) >= 3):
+                groups[-1].append(i)
+            else:
+                groups.append([i])
+        groups = [g for g in groups if len(g) >= 3]
+        used = {i for g in groups for i in g}
+        nl = [i for i in numbered_lines(lines) if i not in covered]
+        if found:
+            # поруч із питаннями з бази — лише рядки з такою ж нумерацією, як у них («48.1» або «7.»):
+            # звичайні нумеровані списки в тексті документа питаннями не є
+            kinds = {"." in nums[m["line"]] for m in found if not m.get("hidden") and nums[m["line"]]}
+            nl = [i for i in nl if ("." in nums[i]) in kinds]
+        for i in sorted((ql | set(nl)) - used):
+            prev = groups[-1] if groups else None
+            if (prev and prev[-1] == i - 1 and prev[-1] not in used and not nums[i]
+                    and not lines[i - 1].rstrip().endswith("?")):
+                prev.append(i)
+            else:
+                groups.append([i])
+        groups.sort()
+        return ["\n".join(lines[i].strip() for i in g) for g in groups]
+
+
+_LEAD = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2})?)\s*[\.\)]\s")
+
+
+def _lead(line: str) -> str:
+    m = _LEAD.match(line)
+    return lead_number(line) or (m.group(1) if m else "")
+
+
+def _alike(line: str, text: str, limit: float) -> bool:
+    """Чи може рядок бути цим формулюванням, прочитаним з помилками (номер і питання вже збіглися)."""
+    letters = [c for c in line if c.isalpha()]
+    if sum("\u0400" <= c <= "\u04ff" for c in letters) < 0.6 * len(letters):
+        return True                            # замість кирилиці — «кракозябри»: лишається номер
+    a = re.sub(r"^[\d\.\s]+|\(.*$", "", fold(line)).strip()
+    b = re.sub(r"\(.*$", "", fold(text)).strip()
+    if len(a) < 0.8 * len(b):
+        b = b[:len(a) + 2]                     # питання перенесено — порівнюємо початок
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= limit
+
+
+ALIKE = 0.6               # впізнано лише один рядок питання
+ALIKE_SURE = 0.5          # впізнано вже кілька рядків того самого питання
+
+
 # --------------------------------------------------------------------------- евристики
 _Q_START = tuple(fold(w) for w in (
     "що ", "які ", "яка ", "який ", "яке ", "як ", "чому ", "чим ", "де ", "коли ", "скільки ",
@@ -361,7 +505,7 @@ _Q_START = tuple(fold(w) for w in (
     "визначте", "наведіть", "розкажіть", "в чому", "у чому", "порівняйте", "обґрунтуйте",
     "что ", "какие ", "какая ", "какой ", "как ", "почему ", "назовите", "перечислите", "опишите",
     "объясните", "дайте определение", "охарактеризуйте", "приведите"))
-_OPT = re.compile(r"^\s*[\(\[]?(?:[A-Ea-eАБВГДЕСОабвгдесо]|[1-5])\s*[\.\)\]]\s*\S")
+_OPT = re.compile(r"^\s*[\(\[]?(?:[A-Ea-eАБВГДЕСОабвгдесо]|[1-5])\s*[\.\)\]]\s*[^\s\d]")
 
 
 _QMARK = re.compile(r"[^\W\d_][»\"”)\]]?\s?\?(?:\s|$)")
@@ -391,7 +535,7 @@ def numbered_lines(lines: Sequence[str]) -> List[int]:
             if _NUM.match(t) and len(_WORD.findall(fold(t))) >= 3 and not t.rstrip().endswith((".", ":", ";", ","))]
 
 
-_OPT_DIGIT = re.compile(r"^\s*[\(\[]?[1-5]\s*[\.\)\]]\s*\S")
+_OPT_DIGIT = re.compile(r"^\s*[\(\[]?[1-5]\s*[\.\)\]]\s*[^\s\d]")      # «1. …», але не «1.1. …»
 
 
 def mcq_lines(lines: Sequence[str]) -> List[int]:
@@ -418,7 +562,12 @@ def mcq_lines(lines: Sequence[str]) -> List[int]:
     def head(a: int) -> int:
         """Початок умови тесту: найближчий питальний рядок у межах 3 над варіантами, інакше 2 рядки."""
         qs = [i for i in range(max(0, a - 3), a) if i in ql]
-        return qs[0] if qs else max(0, a - 2)
+        if not qs:
+            return max(0, a - 2)
+        k = qs[-1]
+        while k - 1 in qs and not lines[k - 1].rstrip().endswith(("?", ".")):
+            k -= 1                                # умова, перенесена на кілька рядків
+        return k
 
     for a, b in blocks(letter):
         heads = {lines[i].strip().lstrip("([")[:1].lower() for i in letter if a <= i <= b}

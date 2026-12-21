@@ -10,7 +10,7 @@ from .paths import settings_path
 DEFAULTS: Dict[str, Any] = {
     "hotkey": dict(DEFAULT_HOTKEY),
     "mode": "manual",            # manual | auto
-    "interval": 5,               # авто: якщо екран рухається безперервно (відео) — пошук раз на N с
+    "interval": 5,               # сек: як часто робити знімок в авто-режимі
     "screen": "cursor",          # cursor | all | <номер екрана з 1>
     "quality": "high",           # high | fast
     "capture": "auto",           # auto | mss | screencapture
@@ -29,6 +29,7 @@ DEFAULTS: Dict[str, Any] = {
     "idle_pause_min": 10,        # пауза ШІ в авто-режимі після N хв бездіяльності (0 = ніколи)
     "tab": "preps",              # preps | questions
     "q_detail": "m",             # «Питання»: обсяг відповіді — m середній | s короткий | a повний
+    "q_ai_limit": 15,            # «Питання»: скільки секунд чекати на ШІ (0 = без ліміту)
     "q_font_px": 14,             # «Питання»: розмір тексту відповіді, px
     "q_fit": True,               # зменшувати шрифт, щоб відповідь вміщалася у вікно без прокрутки
     "q_min_px": 11,              # до якого розміру можна зменшувати, px

@@ -26,7 +26,6 @@ from .hotkey import HOTKEY_RULE, GlobalHotkey, hotkey_text, qt_mods_to_carbon, v
 from . import platform_win
 
 IS_WIN = sys.platform == "win32"
-AUTO_POLL_MS = 500          # авто-режим: як часто перевіряється екран (саме сканування — лише коли щось змінилося)
 IS_MAC = sys.platform == "darwin"
 from .paths import active_db_dir, bundled_data_dir, user_db_dir, user_dir
 from .settings import Settings
@@ -653,6 +652,9 @@ class MainWindow(QWidget):
         self._q_empty_w = None
         self._q_total_h = 0
         self.q_wait_frame = None
+        self._q_limit = QTimer(self)              # ліміт часу на відповідь ШІ («Питання»)
+        self._q_limit.setSingleShot(True)
+        self._q_limit.timeout.connect(self._on_q_limit)
         self.q_shown: List = []
         self.current_frame = 0
         self.has_matches = False
@@ -949,10 +951,8 @@ class MainWindow(QWidget):
         self.interval.setValue(int(self.s["interval"]))
         self.interval.setFixedWidth(90)
         self.interval.valueChanged.connect(self.on_interval)
-        row(g, "Авто-режим: рухоме зображення", self.interval,
-            "В авто-режимі екран перевіряється двічі на секунду, і пошук починається одразу, щойно на ньому "
-            "щось змінилося. Якщо ж зображення рухається безперервно (відео, камери в Zoom) — "
-            "пошук повторюється раз на стільки секунд")
+        row(g, "Інтервал авто-режиму", self.interval,
+            "Як часто робити знімок. Змінився хоч один піксель — екран сканується")
         self.screen_cb = QComboBox()
         self._fill_screens()
         self.screen_cb.currentIndexChanged.connect(self.on_screen)
@@ -1066,6 +1066,15 @@ class MainWindow(QWidget):
             lambda _i: (self._set("q_detail", self.q_detail_cb.currentData()), self._q_rerender()))
         row(g, "Обсяг відповіді", self.q_detail_cb,
             "Середній — суть у кількох реченнях, усі підпитання видно одразу")
+        self.q_limit_sp = QSpinBox()
+        self.q_limit_sp.setRange(0, 120)
+        self.q_limit_sp.setSuffix(" с")
+        self.q_limit_sp.setSpecialValueText("Без ліміту")
+        self.q_limit_sp.setValue(int(self.s["q_ai_limit"]))
+        self.q_limit_sp.setFixedWidth(120)
+        self.q_limit_sp.valueChanged.connect(lambda v: self._set("q_ai_limit", int(v)))
+        row(g, "Скільки чекати на ШІ", self.q_limit_sp,
+            "Лише для питань, яких немає в базі. 0 — без ліміту")
         self.q_px_cb = QComboBox()
         for px in range(11, 21):
             self.q_px_cb.addItem(f"{px} px", px)
@@ -1232,6 +1241,9 @@ class MainWindow(QWidget):
 
     def on_interval(self, v: int) -> None:
         self._set("interval", int(v))
+        if self.s["mode"] == "auto":
+            self.timer.start(int(v) * 1000)
+        self._update_mode_text()
 
     def _ask_permission(self) -> None:
         capture.request_screen_permission()
@@ -1306,7 +1318,7 @@ class MainWindow(QWidget):
         self.seg_auto.setChecked(auto)
         self.seg_manual.setChecked(not auto)
         if auto:
-            self.timer.start(AUTO_POLL_MS)
+            self.timer.start(int(self.s["interval"]) * 1000)
             if self.ready:
                 self.trigger(auto=True)
         else:
@@ -1314,7 +1326,7 @@ class MainWindow(QWidget):
         self._update_mode_text()
 
     def _update_mode_text(self) -> None:
-        self.seg_auto.setText("Авто")
+        self.seg_auto.setText(f'Авто · {self.s["interval"]} с')
         hk = hotkey_text(self.s["hotkey"])
         self.scan_btn.setText(f"Сканувати екран     {hk}")
 
@@ -1710,6 +1722,10 @@ class MainWindow(QWidget):
         # Чекаємо ШІ лише для цього кадру. Якщо для нового екрана ШІ не потрібен, відповідь, що ще в дорозі
         # для попереднього, показувати вже не можна (вона збережеться і з'явиться, коли той екран повернеться).
         self.q_wait_frame = res["frame"] if pending else None
+        if pending and int(self.s["q_ai_limit"]) > 0:
+            self._q_limit.start(int(self.s["q_ai_limit"]) * 1000)
+        else:
+            self._q_limit.stop()
         read = f"прочитано рядків: {res.get('n_lines', 0)}" if res.get("ocr") else "текст не прочитано"
         self._q_local = items
         if items:
@@ -1724,7 +1740,7 @@ class MainWindow(QWidget):
                 self._q_render()
             msg = f"{self._q_now()} · з бази · {t:.1f} с"
             if pending:
-                self.set_status(msg + " · ШІ дивиться решту…", "busy", tab=T)
+                self.set_status(msg + " · решту шукає ШІ…", "busy", tab=T)
             else:
                 page = self._q_page_text()
                 self.set_status(msg + (" · " + page if page else ""), "ok", tab=T)
@@ -1773,7 +1789,10 @@ class MainWindow(QWidget):
         T = "questions"
         if r.get("frame") != self.q_wait_frame:
             return
-        self.q_wait_frame = None
+        partial = bool(r.get("partial"))          # знайдене в базі; на решту питань ШІ ще відповідає
+        if not partial:
+            self.q_wait_frame = None
+            self._q_limit.stop()
         src = "з кешу" if r.get("cached") else f"{r.get('time', 0):.1f} с"
         base = list(self._q_local)                      # знайдене в базі вбудованим розпізнаванням
         got: List = []
@@ -1801,14 +1820,31 @@ class MainWindow(QWidget):
             parts.append("з бази" + (" (екран прочитав ШІ)" if by_ai else ""))
         if n_db < len(items):
             parts.append("відповідь ШІ")
+        if partial:
+            self.set_status(f"{self._q_now()} · " + " · ".join(parts) + f" · {src} · решту шукає ШІ…", "busy", tab=T)
+            return
         page = self._q_page_text()
         self.set_status(f"{self._q_now()} · " + " · ".join(parts) + f" · {src}" + (" · " + page if page else ""),
                         "ok", tab=T)
+
+    def _on_q_limit(self) -> None:
+        """ШІ не вклався у відведений час: більше не чекаємо. Відповідь, якщо вона все ж надійде,
+        збережеться в кеші — її покаже повторне сканування цього екрана."""
+        if self.q_wait_frame is None:
+            return
+        self.q_wait_frame = None
+        n = int(self.s["q_ai_limit"])
+        if not self.q_shown:
+            self._q_empty(f"ШІ не відповів за {n} с.\nНатисніть «Сканувати екран» ще раз —\n"
+                          "готова відповідь з'явиться одразу.")
+        self.set_status(f"{self._q_now()} · " + ("з бази · " if self.q_shown else "")
+                        + f"ШІ не вклався в {n} с", "warn", tab="questions")
 
     def on_q_ai_error(self, frame: int, msg: str) -> None:
         if frame != self.q_wait_frame:
             return
         self.q_wait_frame = None
+        self._q_limit.stop()
         if not self.q_shown:
             self._q_empty("ШІ не відповів.\n" + msg)
         self.set_status("ШІ недоступний: " + msg[:80], "error", tab="questions")

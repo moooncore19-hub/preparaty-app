@@ -126,13 +126,41 @@ def _parse(text: str) -> List[Dict]:
     return out
 
 
-_THINKING_OK = True     # вимикається, якщо API не прийме параметр thinking
+_REJECTED: Dict[str, set] = {}     # модель → параметри, яких вона не приймає
+
+
+def _speed(body: Dict, effort: str, think: bool) -> None:
+    """Глибина «роздумів». У нових моделей вони увімкнені самі й на високому рівні (десятки секунд),
+    тому рівень задаємо явно; think=False — ще й вимикаємо попередні роздуми, де модель це дозволяє."""
+    m = body["model"]
+    body["output_config"] = {"effort": effort}
+    if not think:
+        if "sonnet" in m:
+            body["thinking"] = {"type": "between_tools"}
+        elif "haiku" in m:
+            body["thinking"] = {"type": "disabled"}
+    for k in _REJECTED.get(m, ()):
+        body.pop(k, None)
+
+
+def _post_speed(body: Dict, api_key: str, timeout: float) -> Dict:
+    """Запит; якщо модель не приймає параметр роздумів — повторюємо без нього і запам'ятовуємо."""
+    for k in ("thinking", "output_config", None):
+        try:
+            return _post(body, api_key, timeout)
+        except _BadRequest as e:
+            if k is None or not ({"thinking", "output_config"} & set(body)):
+                raise RuntimeError(f"Помилка ШІ (400): {e}")
+            if k in body:
+                body.pop(k)
+                if any(w in str(e).lower() for w in ("thinking", "effort", "output_config")):
+                    _REJECTED.setdefault(body["model"], set()).add(k)
+    raise RuntimeError("Помилка ШІ (400)")
 
 
 def guess(img_bgr: np.ndarray, api_key: str, model: str, catalog: str,
           timeout: float = 60.0, deep: bool = True) -> Dict:
     """Повертає {"items": [...], "time": сек, "cost": $}. Кидає RuntimeError з українським текстом."""
-    global _THINKING_OK
     if not api_key:
         raise RuntimeError("Не вказано API-ключ Anthropic (Налаштування → ШІ-здогадка).")
     t0 = time.perf_counter()
@@ -151,27 +179,13 @@ def guess(img_bgr: np.ndarray, api_key: str, model: str, catalog: str,
     content.append({"type": "text", "text": "Визнач препарат(и), працюючи покроково. Лише JSON."})
     body = {
         "model": model,
-        "max_tokens": 1400,
+        "max_tokens": 5000,           # разом із «роздумами»
         "system": [{"type": "text", "text": SYSTEM_TMPL.replace("{catalog}", catalog),
                     "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": content}],
     }
-    use_thinking = deep and _THINKING_OK
-    if use_thinking:
-        body["thinking"] = {"type": "enabled", "budget_tokens": 2000}
-        body["max_tokens"] = 4000
-    try:
-        resp = _post(body, api_key, timeout)
-    except _BadRequest as e:
-        if not use_thinking:
-            raise RuntimeError(f"Помилка ШІ (400): {e}")
-        _THINKING_OK = False                 # модель/API не підтримує thinking — працюємо без нього
-        body.pop("thinking", None)
-        body["max_tokens"] = 1400
-        try:
-            resp = _post(body, api_key, timeout)
-        except _BadRequest as e2:
-            raise RuntimeError(f"Помилка ШІ (400): {e2}")
+    _speed(body, "medium" if deep else "low", think=deep)
+    resp = _post_speed(body, api_key, timeout)
     text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
     try:
         items = _parse(text)
@@ -278,7 +292,8 @@ ANSWER_SYSTEM = """Ти — викладач патофізіології сто
 
 Якщо перед питаннями подано «Контекст» (усе, що було на екрані) — використовуй його лише щоб зрозуміти,
 про що питання (наприклад, до якої теми належить підпункт «Визначення»). Відповідай тільки на
-пронумеровані питання зі списку «Питання».
+пронумеровані питання зі списку «Питання». Текст міг бути розпізнаний автоматично — у "question" віднови
+помилки в літерах. Якщо пункт списку — не навчальне питання (чат, меню, заголовок) — просто пропусти його.
 
 Відповідь — лише JSON без пояснень, по одному елементу на кожне питання, "n" — номер питання зі списку:
 {"items":[{"n":1,"question":"формулювання питання","choice":null,"answer":"…"}]}"""
@@ -359,10 +374,8 @@ def _ask(api_key: str, model: str, system: str, content: List[Dict], max_tokens:
     body = {"model": model, "max_tokens": max_tokens,
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": content}]}
-    try:
-        resp = _post(body, api_key, timeout)
-    except _BadRequest as e:
-        raise RuntimeError(f"Помилка ШІ (400): {e}")
+    _speed(body, "low", think=False)
+    resp = _post_speed(body, api_key, timeout)
     out = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
     try:
         items = _items(out)
@@ -376,7 +389,7 @@ def read_screen(api_key: str, model: str, img_bgr: np.ndarray, timeout: float = 
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                             "data": _encode(img_bgr, 1800)}},
                {"type": "text", "text": "Випиши питання з екрана. Лише JSON."}]
-    raw, dt, cost = _ask(api_key, model, READ_SYSTEM, content, 1500, timeout)
+    raw, dt, cost = _ask(api_key, model, READ_SYSTEM, content, 4000, timeout)
     items = []
     for it in raw:
         text = _s(it.get("text") or it.get("question"))
@@ -406,9 +419,9 @@ def answer_questions(api_key: str, model: str, questions: List[str], context: Op
     questions = questions[:8]
     msg = ""
     if context:
-        msg += "Контекст (усе з екрана):\n" + "\n".join("· " + c for c in context[:30]) + "\n\n"
+        msg += "Контекст (усе з екрана):\n" + "\n".join("· " + c for c in context[:40]) + "\n\n"
     msg += "Питання:\n" + "\n".join(f"{i + 1}) {q}" for i, q in enumerate(questions)) + "\n\nЛише JSON."
-    raw, dt, cost = _ask(api_key, model, ANSWER_SYSTEM, [{"type": "text", "text": msg}], 2200, timeout)
+    raw, dt, cost = _ask(api_key, model, ANSWER_SYSTEM, [{"type": "text", "text": msg}], 4000, timeout)
     out: List[Optional[Dict]] = [None] * len(questions)
     free = []
     for it in raw:
@@ -437,5 +450,5 @@ def answer_from_text(api_key: str, model: str, text: str, known: Optional[List[s
     if known:
         msg += "Уже є відповідь (пропусти): " + "; ".join(known[:12]) + "\n"
     raw, dt, cost = _ask(api_key, model, TEXT_SYSTEM, [{"type": "text", "text": msg + "Лише JSON."}],
-                         2200, timeout)
+                         4000, timeout)
     return {"items": _answers(raw)[:6], "time": dt, "cost": cost}
