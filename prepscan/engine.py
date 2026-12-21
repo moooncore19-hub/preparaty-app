@@ -28,6 +28,10 @@ from .paths import bundled_data_dir, index_cache_path
 AI_SKIP_TEXT = {"idle": "ШІ на паузі: немає активності", "seen": ""}
 
 
+def _norm_q(t: str) -> str:
+    return re.sub(r"[\W\d_]+", "", (t or "").lower())
+
+
 def _has_content(img: np.ndarray) -> bool:
     """Чи є на знімку хоч щось, крім рівного фону (текст на білому аркуші — теж «щось»)."""
     g = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (480, 300), interpolation=cv2.INTER_AREA)
@@ -225,6 +229,7 @@ class Engine(QObject):
                 elif time.monotonic() < self._q_err_until:
                     want = False                              # щойно була помилка ШІ — не спамимо запитами
             cached = None
+            send = False
             if want:
                 known = [m["qid"] for m in matches]
                 if not by_image:
@@ -256,13 +261,15 @@ class Engine(QObject):
                             self._q_img_last_t = time.monotonic()
                             self._q_img_sent.append(sig)
                 res["ai_pending"] = want
-                if send:
-                    self.guard.session_calls += 1
-                    threading.Thread(target=self._run_q_ai, daemon=True,
-                                     args=(frame, key, payload, known, job["api_key"], job["model"])).start()
+            # спершу результат сканування, потім (у фоні) запит до ШІ — щоб відповідь ШІ ніколи
+            # не прийшла у вікно раніше за результат, якого вона стосується
             self.q_result.emit(res)
             if cached:
                 self.q_ai_result.emit(cached)
+            if want and send:
+                self.guard.session_calls += 1
+                threading.Thread(target=self._run_q_ai, daemon=True,
+                                 args=(frame, key, payload, known, job["api_key"], job["model"])).start()
         except Exception as e:
             traceback.print_exc()
             self.q_result.emit({"skipped": True, "reason": "error", "error": str(e)})
@@ -299,6 +306,29 @@ class Engine(QObject):
             r = ai.answer_questions(api_key, model, self._q_catalog, text=payload.get("text"),
                                     img_bgr=payload.get("img"), known=known)
             self.guard.add_cost(r.get("cost", 0.0))
+            # ШІ сказав «це питання з бази» — перевіряємо самі за словами. Не схоже (наприклад,
+            # зіставив за номером) — питання не з бази: просимо відповісти на нього прямо
+            wrong = [it for it in r["items"] if it.get("db") and self.bank is not None
+                     and not self.bank.verify(it["db"], it.get("question", ""))]
+            if wrong:
+                for it in wrong:
+                    it["db"] = None
+                try:
+                    r2 = ai.answer_questions(
+                        api_key, model, "",
+                        text="Дай відповіді на ці питання:\n" + "\n".join(it["question"] for it in wrong))
+                    self.guard.add_cost(r2.get("cost", 0.0))
+                    self.guard.session_calls += 1
+                    ans = {_norm_q(a["question"]): a for a in r2["items"]}
+                    for k, it in enumerate(wrong):
+                        a = ans.get(_norm_q(it["question"])) or (r2["items"][k] if k < len(r2["items"]) else None)
+                        if a:
+                            it["answer"] = a.get("answer", "")
+                            it["choice"] = it.get("choice") or a.get("choice")
+                    r["time"] = r.get("time", 0.0) + r2.get("time", 0.0)
+                except Exception:
+                    traceback.print_exc()
+                r["items"] = [it for it in r["items"] if it.get("db") or it.get("answer") or it.get("choice")]
             with self._q_lock:
                 self._q_cache[key] = {"items": r["items"], "mode": r.get("mode")}
                 if len(self._q_cache) > 200:

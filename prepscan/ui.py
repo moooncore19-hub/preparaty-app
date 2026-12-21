@@ -547,7 +547,7 @@ class QuestionCard(QFrame):
     BASE_PX = 13
 
     def __init__(self, *, item=None, ai_item: Optional[Dict] = None, kind: str = "db", px: int = 13,
-                 only: Optional[List[str]] = None) -> None:
+                 only: Optional[List[str]] = None, short: bool = True) -> None:
         super().__init__()
         self.setObjectName("Card")
         if kind == "ai":
@@ -572,15 +572,18 @@ class QuestionCard(QFrame):
             if item.sub:
                 self._add(_esc(f'{item.parent["n"]}. {item.parent["title"]}'), "faint", select=False)
             lay.addWidget(sep())
+            def ans(sub: Dict) -> str:
+                return (sub.get("s") or sub["a"]) if short else sub["a"]
+
             if item.sub:
-                self._add(None, "answer", md=item.sub["a"])
+                self._add(None, "answer", md=ans(item.sub))
             else:
                 # only — показати лише ці підпитання (на екрані є не всі)
                 for sub in item.parent["subs"]:
                     if only is not None and sub["n"] not in only:
                         continue
                     head = f'{sub["n"]}. {sub["q"]} ({sub["pts"]} б.)'
-                    self._add(None, "answer", md=sub["a"], head=head)
+                    self._add(None, "answer", md=ans(sub), head=head)
             if kind == "ai_db" and ai_item and ai_item.get("question"):
                 self._add("На екрані: " + _esc(ai_item["question"]), "faint", select=False)
         else:
@@ -1076,6 +1079,10 @@ class MainWindow(QWidget):
         g.addWidget(label("Питання з бази відповідаються миттєво й безкоштовно. На інші питання відповідає "
                           "ШІ (ключ і модель — у розділі вище); у ШІ надсилається розпізнаний текст, "
                           "а якщо текст прочитати не вдалося — знімок.", "faint", wrap=True))
+        self.q_short_tg = Toggle(bool(self.s["q_short"]))
+        self.q_short_tg.toggled.connect(lambda v: (self._set("q_short", v), self._q_rerender()))
+        row(g, "Короткі відповіді", self.q_short_tg,
+            "Головне в 1–3 рядках на підпитання; вимкніть, щоб бачити повні відповіді")
         self.q_px_cb = QComboBox()
         for px in range(11, 21):
             self.q_px_cb.addItem(f"{px} px", px)
@@ -1161,6 +1168,11 @@ class MainWindow(QWidget):
         from . import ocr
         st = ocr.status()
         self.q_install.setVisible(IS_WIN and not st.get("cyrillic"))
+
+    def _q_rerender(self) -> None:
+        if self.q_shown:
+            self._q_view = []
+            self._q_render(self.q_shown)
 
     def _q_fit_reset(self) -> None:
         for w in self._q_widgets:
@@ -1924,6 +1936,7 @@ class MainWindow(QWidget):
         замість кількох) — так на екран вміщається більше."""
         view, builders = [], []
         px = int(self.s["q_font_px"])
+        short = bool(self.s["q_short"])
         k = 0
         while k < len(items):
             kind, it, ai_it = items[k]
@@ -1940,7 +1953,7 @@ class MainWindow(QWidget):
                     only = None if nums == allsubs else nums
                     view.append(("db", pid, tuple(nums)))
                     builders.append(lambda parent=parent, only=only:
-                                    QuestionCard(item=parent, kind="db", px=px, only=only))
+                                    QuestionCard(item=parent, kind="db", px=px, only=only, short=short))
                     k = j + 1
                     continue
             if kind == "ai":
@@ -1948,7 +1961,7 @@ class MainWindow(QWidget):
             else:
                 view.append((kind, it.qid))
             builders.append(lambda kind=kind, it=it, ai_it=ai_it:
-                            QuestionCard(item=it, ai_item=ai_it, kind=kind, px=px))
+                            QuestionCard(item=it, ai_item=ai_it, kind=kind, px=px, short=short))
             k += 1
         self._q_show(view, builders)
 

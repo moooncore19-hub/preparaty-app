@@ -71,7 +71,9 @@ def _close(a: str, b: str) -> bool:
     if m < 5:
         return False
     sa, sb = (a, b) if len(a) <= len(b) else (b, a)
-    if m >= 6 and sb.startswith(sa):           # різні закінчення
+    # різні закінчення того самого слова (а не довше слово з тим самим початком:
+    # «тромбоцит» ≠ «тромбоцитопат», «гіпоксі» ≠ «гіпоксемі»)
+    if m >= 6 and sb.startswith(sa) and len(sb) - len(sa) <= 1:
         return True
     if abs(len(a) - len(b)) > 2:
         return False
@@ -165,6 +167,32 @@ class QuestionBank:
         return "\n".join(rows)
 
     # ------------------------------------------------------------------ пошук
+    def verify(self, qid: str, text: str) -> bool:
+        """Чи справді формулювання text (як його переписав ШІ) — це питання qid з бази.
+        Захист від зіставлення «за номером»: потрібна суттєва спільність слів в обидва боки."""
+        it = self.by_id.get(qid)
+        if it is None:
+            return False
+        ts = stems(text)
+        if not ts:
+            return False
+        own = list(it.st)
+        if it.sub:
+            ctx = set(own) | set(stems(it.parent["title"]))
+        else:
+            ctx = set(own)
+            for sb in it.parent["subs"]:
+                ctx |= set(stems(sb["q"]))
+
+        def has(words, w):
+            return any(_close(w, x) for x in words)
+
+        w_own = sum(self.idf.get(x, 3.0) for x in own) or 1.0
+        cov_item = sum(self.idf.get(x, 3.0) for x in own if has(ts, x)) / w_own
+        w_txt = sum(self.idf.get(x, 3.0) for x in ts) or 1.0
+        cov_text = sum(self.idf.get(x, 3.0) for x in ts if has(ctx, x)) / w_txt
+        return cov_item >= 0.5 and cov_text >= 0.45
+
     def match(self, lines: Sequence[str], max_results: int = 12, with_hidden: bool = False) -> List[Dict]:
         """lines — рядки тексту з екрана в порядку читання. Повертає [{qid, score, line, span, kind}].
         with_hidden=True — разом із заголовками питань, які не показуються окремо (позначка "hidden"),
@@ -247,27 +275,37 @@ class QuestionBank:
                         hit_words += 1
                     else:
                         extra_w += self.idf.get(w, 3.0)
-            purity = min(1.0, hit_words / max(1, win_words))
             numbered = nums[i] == it.number
             n_hit = sum(1 for lc in locs if any(j in lc for j in rng))
-            if numbered:
-                # номер збігся: досить частини слів — рятує рядки з помилками розпізнавання
-                if k <= 2:
-                    ok = cov >= 0.6 and win_words <= k + 3 and span == 1
-                elif k == 3:
-                    ok = (cov >= 0.6 or (cov >= 0.4 and n_hit >= 2)) and span <= 2 \
-                        and win_words <= 3 * k + 4 and purity >= 0.3
-                else:
-                    ok = (cov >= 0.55 or (cov >= 0.4 and n_hit >= 3)) and win_words <= 3 * k + 8 \
-                        and purity >= 0.3
-            # короткі формулювання (1–2 стеми) — лише якщо рядок майже ними й вичерпується
-            elif k <= 2:
-                ok = cov >= 0.999 and win_words <= k + 3 and span == 1
+            # «зайві» слова у вікні — ті, яких немає у формулюванні. Рядок має БУТИ цим питанням,
+            # а не просто містити його слова: інакше «кропив'янка, набряк Квінке» стає питанням
+            # «Набряки», а чуже питання з кількома спільними словами — питанням з бази
+            extra = win_words - hit_words
+            missing = k - n_hit
+            # допуск для пронумерованого рядка: замість не знайденого слова формулювання в рядку
+            # стоїть СХОЖЕ слово (спотворене розпізнаванням), а не просто інше слово
+            garbled_ok = False
+            if numbered and missing == 1 and extra <= 1:
+                miss = [s_ for s_, lc in zip(it.st, locs) if not any(j in lc for j in rng)]
+                others = [w for j in rng for w in L[j] if not any(_close(w, s_) for s_ in it.st)]
+                garbled_ok = bool(miss) and any(
+                    _lev(w, miss[0], max(3, int(len(miss[0]) * 0.9))) <= max(3, int(len(miss[0]) * 0.9))
+                    for w in others)
+            if k <= 2:
+                ok = cov >= 0.999 and span == 1 and extra == 0
             elif k == 3:
-                ok = cov >= 0.999 and span <= 2 and win_words <= 3 * k + 4 and purity >= 0.5
+                ok = (cov >= 0.999 and span <= 2 and extra <= 1) or (garbled_ok and span == 1 and cov >= 0.4)
             else:
-                need = 0.8 if k <= 5 else 0.72
-                ok = cov >= need and win_words <= 3 * k + 8 and purity >= 0.45
+                # пропущені слова формулювання + чужі слова в рядку: разом небагато
+                # (одне слово могло не прочитатися, одне — прочитатися з помилкою)
+                if k <= 5:
+                    ok = cov >= 0.8 and missing <= 1 and missing + extra <= 2
+                else:
+                    ok = cov >= 0.72 and missing <= 2 and missing + extra <= 3
+                # рядок починається саме з номера цього питання: одне слово з помилкою розпізнавання
+                # замість правильного — допустимо (чуже питання з тим самим номером так не пройде:
+                # у нього не збігаються більшість слів)
+                ok = ok or (garbled_ok and cov >= 0.6)
             if ok:
                 # наскільки формулювання і рядок збігаються як множини слів (з вагами):
                 # точне й повне формулювання перемагає і довше «частково схоже», і коротше «вкладене»
@@ -275,11 +313,10 @@ class QuestionBank:
                           for s, lc in zip(it.st, locs))
                 sim = got / (w_tot + extra_w)
                 found.append({"qid": it.qid, "score": round(min(cov, 1.0), 3), "line": i, "span": span,
-                              "weight": got, "sim": sim * (1.5 if numbered else 1.0),
+                              # номер рядка лише розв'язує нічию між однаковими формулюваннями
+                              "weight": got, "sim": sim * (1.02 if numbered else 1.0),
                               "kind": "sub" if it.sub else "question",
-                              # короткий заголовок теми всередині довшого рядка: картку показуємо,
-                              # але сам рядок може бути окремим питанням (його ще може розібрати ШІ)
-                              "loose": k <= 2 and win_words > hit_words})
+                              "loose": False})
         if not found:
             return []
         # один рядок — одне питання: лишаємо формулювання, що найточніше збігається з рядком
