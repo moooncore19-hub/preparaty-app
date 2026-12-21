@@ -495,7 +495,8 @@ class DescBlock(QWidget):
 # ------------------------------------------------------------------ відповіді на питання
 def _inline_md(t: str) -> str:
     t = _esc(t)
-    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    return re.sub(r"(?<![\*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\*\w])", r"<i>\1</i>", t)
 
 
 def md_html(text: str) -> str:
@@ -608,6 +609,7 @@ class MainWindow(QWidget):
     req_scan = Signal(dict)
     req_qscan = Signal(dict)
     req_qload = Signal()
+    req_qcheck = Signal()
     upd_found = Signal(object, bool)      # UpdateInfo|None, ручна перевірка
     upd_error = Signal(str, bool)
     upd_progress = Signal(int, int)
@@ -632,13 +634,15 @@ class MainWindow(QWidget):
         self._status = {"preps": ("", "info"), "questions": ("", "info")}
         self._sub = {"preps": "Завантаження…", "questions": "Завантаження питань…"}
         self.q_bank = None
-        self.q_frame = 0
+        self._q_view: List = []
+        self._q_widgets: List = []
         self.q_wait_frame = None
         self.q_shown: List = []
         self.current_frame = 0
         self.has_matches = False
         self.ai_wait_frame = None
         self.display_kind = "none"
+        self._shown_ids = None
         self._pending_manual = False
 
         # фоновий рушій
@@ -660,6 +664,8 @@ class MainWindow(QWidget):
         self.engine.q_ai_error.connect(self.on_q_ai_error)
         self.req_qscan.connect(self.engine.scan_questions)
         self.req_qload.connect(self.engine.load_questions)
+        self.req_qcheck.connect(self.engine.check_ocr)
+        self.engine.q_check.connect(self.on_q_check)
         self._load = self.req_load.emit
         self._scan = self.req_scan.emit
 
@@ -1032,6 +1038,12 @@ class MainWindow(QWidget):
         self.q_install.clicked.connect(self._q_install)
         self.q_install.hide()
         g.addWidget(self.q_install)
+        self.q_check_btn = QPushButton("Перевірити розпізнавання")
+        self.q_check_btn.clicked.connect(self._q_check)
+        g.addWidget(self.q_check_btn)
+        self.q_check_lb = label("", "faint", wrap=True, select=True)
+        self.q_check_lb.hide()
+        g.addWidget(self.q_check_lb)
 
         # --- база
         g = group("База препаратів")
@@ -1083,6 +1095,18 @@ class MainWindow(QWidget):
         from . import ocr
         st = ocr.status()
         self.q_install.setVisible(IS_WIN and not st.get("cyrillic"))
+
+    def _q_check(self) -> None:
+        self.q_check_btn.setEnabled(False)
+        self.q_check_lb.setText("Перевіряю…")
+        self.q_check_lb.show()
+        self.req_qcheck.emit()
+
+    def on_q_check(self, ok: bool, text: str) -> None:
+        self.q_check_btn.setEnabled(True)
+        self.q_check_lb.setText(("✓ " if ok else "✗ ") + text)
+        self.q_check_lb.setStyleSheet(f"color: {GREEN if ok else AMBER};")
+        self.q_check_lb.show()
 
     def _q_install(self) -> None:
         from . import ocr
@@ -1325,6 +1349,10 @@ class MainWindow(QWidget):
         self.ready_tabs["questions"] = True
         self._set_sub("questions", f"{n_q} питань · {n_sub} підпитань")
         self.set_status(f"Готово · {hotkey_text(self.s['hotkey'])} — сканувати", "ok", tab="questions")
+        from . import ocr
+        if not ocr.usable():
+            self.set_status("Немає розпізнавання кирилиці — див. Налаштування → Питання" if IS_WIN else
+                            "Текст з екрана не читається — питання читатиме ШІ зі знімка", "warn", tab="questions")
         if self.tab == "questions":
             self.scan_btn.setEnabled(True)
             if self.s["mode"] == "auto":
@@ -1506,8 +1534,11 @@ class MainWindow(QWidget):
         if ms:
             self.has_matches = True
             self.ai_wait_frame = None
+            ids = tuple(dict.fromkeys((m["entry_id"], m.get("image")) for m in ms))
+            if not (auto and self.display_kind == "match" and ids == self._shown_ids):
+                self._render([("match", m) for m in ms])       # ті самі препарати — не збиваємо прокрутку
+                self._shown_ids = ids
             self.display_kind = "match"
-            self._render([("match", m) for m in ms])
             n = len({m["entry_id"] for m in ms})
             self.set_status(f"Знайдено в базі: {n} · {t:.2f} с", "ok", tab="preps")
             return
@@ -1582,49 +1613,63 @@ class MainWindow(QWidget):
                 if not capture.has_screen_permission():
                     self.banner.show()
             return
-        self.q_frame = res["frame"]
         auto = res.get("auto")
         t = res["time"]
+        pending = bool(res.get("ai_pending"))
         items = []
         for m in res["matches"]:
             it = self.q_bank.by_id.get(m["qid"]) if self.q_bank else None
-            if it is not None:
+            if it is not None and not any(it is x[1] for x in items):
                 items.append(("db", it, None))
-        if res.get("ai_pending"):
+        if pending:
             self.q_wait_frame = res["frame"]
+        elif not auto:
+            self.q_wait_frame = None          # нове ручне сканування — стара відповідь ШІ вже не потрібна
+        read = f"прочитано рядків: {res.get('n_lines', 0)}" if res.get("ocr") else "текст не прочитано"
         if items:
-            self.q_shown = items
-            self._q_render(items, pending=res.get("ai_pending"))
-            n = len(items)
-            msg = f"Знайдено в базі: {n} · {t:.2f} с"
-            if res.get("ai_pending"):
+            shown_db = [x[1].qid for x in self.q_shown if x[0] == "db"]
+            if not ((auto or pending) and shown_db == [x[1].qid for x in items]):
+                # той самий набір питань не перемальовуємо: не збиваємо прокрутку й не прибираємо
+                # вже показані відповіді ШІ (якщо ШІ відповість інакше — картки оновить on_q_ai)
+                self.q_shown = items
+                self._q_render(items)
+            msg = f"Знайдено в базі: {len(items)} · {t:.2f} с"
+            if pending:
                 self.set_status(msg + " · ШІ дивиться решту…", "busy", tab=T)
             else:
                 self.set_status(msg, "ok", tab=T)
             return
-        if res.get("ai_pending"):
+        if pending:
             if not auto or not self.q_shown:
                 self.q_shown = []
-                self._q_empty("Питання не з бази.\nШІ готує відповідь…", busy=True)
+                self._q_empty("Питання не з бази.\nШІ готує відповідь…" if res.get("ocr") else
+                              "Текст прочитати не вдалося.\nШІ читає питання зі знімка…", busy=True)
             self.set_status("Немає в базі · питаю ШІ…", "busy", tab=T)
             return
         note = res.get("ai_note")
         if res.get("ai_hint"):
             if not auto or not self.q_shown:
                 self.q_shown = []
-                self._q_empty("Питання не знайдено в базі.\nДодайте API-ключ у налаштуваннях,\n"
-                              "щоб на інші питання відповідав ШІ.")
-            self.set_status(f"Не знайдено · {t:.2f} с", "warn", tab=T)
+                if res.get("ocr"):
+                    self._q_empty("Питання не знайдено в базі.\nДодайте API-ключ у налаштуваннях,\n"
+                                  "щоб на інші питання відповідав ШІ.")
+                else:
+                    self._q_empty("Не вдалося прочитати текст з екрана.\n"
+                                  + ((res.get("ocr_error") or "") + "\n" if res.get("ocr_error") else "")
+                                  + ("Встановіть розпізнавання кирилиці (Налаштування → Питання)\nабо додайте "
+                                     if IS_WIN else "Додайте ")
+                                  + "API-ключ — тоді питання читатиме ШІ зі знімка.")
+            self.set_status(f"Не знайдено · {t:.2f} с · {read}", "warn", tab=T)
             return
         if not auto:
             self.q_shown = []
             if not res.get("ocr"):
-                txt = ("Не вдалося прочитати текст з екрана.\n" + (res.get("ocr_error") or "")
-                       + "\nУвімкніть ШІ в налаштуваннях — він прочитає питання зі знімка.")
+                self._q_empty("Не вдалося прочитати текст з екрана.\n" + (res.get("ocr_error") or ""))
+            elif not res.get("n_lines"):
+                self._q_empty("На екрані не знайдено тексту.")
             else:
-                txt = "На екрані не знайдено питань."
-            self._q_empty(txt)
-            self.set_status(note or f"Не знайдено · {t:.2f} с", "warn", tab=T)
+                self._q_empty("На екрані не знайдено питань.")
+            self.set_status(note or f"Не знайдено · {t:.2f} с · {read}", "warn", tab=T)
         elif note:
             self.set_status(note, "warn", tab=T)
 
@@ -1634,17 +1679,19 @@ class MainWindow(QWidget):
             return
         self.q_wait_frame = None
         src = "з кешу, без запиту" if r.get("cached") else f"{r.get('time', 0):.1f} с"
-        have = {id(x[1]) for x in self.q_shown if x[1] is not None}
+        base = [x for x in self.q_shown if x[0] == "db"]
+        have = [x[1] for x in base]
         add = []
         for it in r.get("items", []):
             dbit = self.q_bank.by_id.get(it.get("db") or "") if (self.q_bank and it.get("db")) else None
             if dbit is not None:
-                if id(dbit) not in have:
+                # те саме питання (або його підпитання, коли вже показано питання цілком) не дублюємо
+                if not any(dbit is h or (dbit.sub and not h.sub and h.parent is dbit.parent) for h in have):
                     add.append(("ai_db", dbit, it))
-                    have.add(id(dbit))
+                    have.append(dbit)
             elif it.get("answer") or it.get("choice"):
                 add.append(("ai", None, it))
-        items = [x for x in self.q_shown if x[0] == "db"] + add
+        items = base + add
         if not items:
             self._q_empty("ШІ не знайшов питань на екрані.")
             self.q_shown = []
@@ -1665,47 +1712,59 @@ class MainWindow(QWidget):
         if frame != self.q_wait_frame:
             return
         self.q_wait_frame = None
-        if not [x for x in self.q_shown if x[0] == "db"]:
-            self._q_empty("Питання не з бази.\n" + msg)
+        if not self.q_shown:
+            self._q_empty("Питання не з бази, а ШІ не відповів.\n" + msg)
         self.set_status("ШІ недоступний: " + msg[:80], "error", tab="questions")
 
-    def _q_clear(self) -> None:
-        while self.qrl.count() > 1:
-            it = self.qrl.takeAt(0)
-            w = it.widget()
-            if w:
-                w.hide()
-                w.deleteLater()
+    # картки вкладки «Питання» оновлюються частинами: те, що вже показано й не змінилося,
+    # лишається на місці (з прокруткою і розгорнутими блоками), нові картки додаються знизу
+    def _q_show(self, view: List, builders: List) -> None:
+        keep = 0
+        while keep < min(len(view), len(self._q_view)) and view[keep] == self._q_view[keep]:
+            keep += 1
+        for w in self._q_widgets[keep:]:
+            self.qrl.removeWidget(w)
+            w.hide()
+            w.deleteLater()
+        del self._q_widgets[keep:]
+        for k in range(keep, len(view)):
+            w = builders[k]()
+            self.qrl.insertWidget(k, w)
+            self._q_widgets.append(w)
+        self._q_view = list(view)
+        if keep == 0:
+            self.qscroll.verticalScrollBar().setValue(0)
 
     def _q_empty(self, text: str = "", busy: bool = False) -> None:
-        self._q_clear()
         if not text:
             text = ("Відкрийте питання на екрані (білет, тест, слайд, чат)\nі натисніть «Сканувати екран»\n"
                     "або гарячу клавішу.")
-        box = QWidget()
-        bl = QVBoxLayout(box)
-        bl.setContentsMargins(10, 60, 10, 10)
-        if busy:
-            icon = label("ШІ", "empty")
-            icon.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {AMBER}; letter-spacing: 1.5px;")
-            icon.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            bl.addWidget(icon)
-        t = label(text, "empty", wrap=True)
-        t.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        bl.addWidget(t)
-        self.qrl.insertWidget(0, box)
 
-    def _q_render(self, items: List, pending: bool = False) -> None:
-        self._q_clear()
-        k = 0
+        def build() -> QWidget:
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(10, 60, 10, 10)
+            if busy:
+                icon = label("ШІ", "empty")
+                icon.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {AMBER}; letter-spacing: 1.5px;")
+                icon.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+                bl.addWidget(icon)
+            t = label(text, "empty", wrap=True)
+            t.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            bl.addWidget(t)
+            return box
+
+        self._q_show([("empty", text, busy)], [build])
+
+    def _q_render(self, items: List) -> None:
+        view, builders = [], []
         for kind, it, ai_it in items:
-            self.qrl.insertWidget(k, QuestionCard(item=it, ai_item=ai_it, kind=kind))
-            k += 1
-        if pending:
-            w = label("ШІ перевіряє інші питання на екрані…", "faint", wrap=True)
-            w.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            self.qrl.insertWidget(k, w)
-        self.qscroll.verticalScrollBar().setValue(0)
+            if kind == "ai":
+                view.append(("ai", ai_it.get("question"), ai_it.get("choice"), ai_it.get("answer")))
+            else:
+                view.append((kind, it.qid))
+            builders.append(lambda kind=kind, it=it, ai_it=ai_it: QuestionCard(item=it, ai_item=ai_it, kind=kind))
+        self._q_show(view, builders)
 
     # ---------------------------------------------------------- відмальовка
     def _clear(self) -> None:
@@ -1735,6 +1794,7 @@ class MainWindow(QWidget):
         self.rl.insertWidget(0, box)
 
     def _render(self, items: List) -> None:
+        self._shown_ids = None
         self._clear()
         if not items or self.db is None:
             return

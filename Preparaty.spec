@@ -11,6 +11,7 @@ with open(os.path.join(ROOT, "prepscan", "version.py"), encoding="utf-8") as f:
 from PyInstaller.utils.hooks import collect_submodules  # noqa: E402
 
 HIDDEN = ["prepscan._build_info", "certifi"]
+EXTRA_DATAS = []
 if sys.platform == "darwin":
     for mod in ("objc", "Foundation", "CoreFoundation", "Quartz", "CoreML", "Vision"):
         try:
@@ -22,11 +23,23 @@ elif sys.platform == "win32":
         HIDDEN += collect_submodules("winrt")
     except Exception:
         pass
+    # таблиці проєкцій WinRT (_table.pywinrt) лежать поруч із модулями і потрібні під час імпорту;
+    # зазвичай їх додає власний hook пакета winrt — дублюємо на випадок, якщо він не спрацює
+    try:
+        import winrt
+        for base in list(winrt.__path__):
+            for d, _dirs, files in os.walk(base):
+                for fn in files:
+                    if fn.endswith(".pywinrt"):
+                        rel = os.path.relpath(d, os.path.dirname(base))
+                        EXTRA_DATAS.append((os.path.join(d, fn), rel))
+    except Exception:
+        pass
 
 a = Analysis(  # noqa: F821
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
-    datas=[(os.path.join(ROOT, "data"), "data")],
+    datas=[(os.path.join(ROOT, "data"), "data")] + EXTRA_DATAS,
     hiddenimports=HIDDEN,
     excludes=["tkinter", "matplotlib", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
               "PySide6.QtQml", "PySide6.QtQuick", "PySide6.Qt3DCore", "PySide6.QtMultimedia"],

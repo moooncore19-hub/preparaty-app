@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import cv2
 import numpy as np
@@ -26,32 +26,82 @@ _state = {"checked": False, "backend": None, "langs": [], "cyrillic": False, "er
 
 # ------------------------------------------------------------------ спільне
 def _group_lines(words: List[Line]) -> List[Line]:
-    """Об'єднує фрагменти в рядки за вертикаллю і сортує згори донизу, зліва направо."""
+    """Склеює фрагменти одного рядка і повертає рядки в порядку читання: блок за блоком
+    (абзац/колонка — рядки одного кегля один під одним), блоки — згори донизу, зліва направо.
+    Завдяки цьому рядки сусідньої колонки (чат Zoom, список учасників) не вклинюються між
+    рядками одного питання."""
     if not words:
         return []
-    words = sorted(words, key=lambda w: (w[1][1] + w[1][3] / 2, w[1][0]))
-    lines: List[List[Line]] = []
-    for w in words:
-        cy, h = w[1][1] + w[1][3] / 2, max(1, w[1][3])
-        if lines:
-            last = lines[-1]
-            ly = sum(x[1][1] + x[1][3] / 2 for x in last) / len(last)
-            lh = max(x[1][3] for x in last)
-            # той самий рядок: центри близько і фрагменти не надто далеко по горизонталі
-            right = max(x[1][0] + x[1][2] for x in last)
-            if abs(cy - ly) < 0.5 * max(h, lh) and w[1][0] - right < 6 * max(h, lh):
-                last.append(w)
+    # 1) фрагменти (слова або шматки рядків) → рядки: спершу смуги за вертикаллю, потім розбиття
+    #    смуги на окремі рядки там, де між сусідніми фрагментами великий проміжок (інша колонка)
+    frags = [(t.strip(), x, y, max(1, w), max(1, h)) for t, (x, y, w, h) in words if t and t.strip()]
+    if not frags:
+        return []
+    frags.sort(key=lambda f: f[2] + f[4] / 2)
+    bands: List[list] = []           # [сума cy, кількість, макс. висота, [фрагменти]]
+    for f in frags:
+        cy, h = f[2] + f[4] / 2, f[4]
+        for bnd in reversed(bands[-3:]):
+            if abs(cy - bnd[0] / bnd[1]) < 0.5 * max(h, bnd[2]):
+                bnd[0] += cy
+                bnd[1] += 1
+                bnd[2] = max(bnd[2], h)
+                bnd[3].append(f)
+                break
+        else:
+            bands.append([cy, 1, h, [f]])
+    rows: List[list] = []            # [x0, y0, x1, y1, [(x, текст)]]
+    for bnd in bands:
+        fs = sorted(bnd[3], key=lambda f: f[1])
+        hs = sorted(f[4] for f in fs)
+        hmed = hs[len(hs) // 2]
+        cur = None
+        for t, x, y, w, h in fs:
+            if cur is not None and x - cur[2] < 2.5 * max(hmed, min(h, cur[3] - cur[1])):
+                cur[1], cur[2], cur[3] = min(cur[1], y), max(cur[2], x + w), max(cur[3], y + h)
+                cur[4].append((x, t))
+            else:
+                cur = [x, y, x + w, y + h, [(x, t)]]
+                rows.append(cur)
+    if not rows:
+        return []
+    rows.sort(key=lambda r: (r[1], r[0]))
+    # 2) рядки → блоки (об'єднання сусідніх по вертикалі рядків, що перекриваються по горизонталі)
+    n = len(rows)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        xi0, yi0, xi1, yi1 = rows[i][:4]
+        hi = yi1 - yi0
+        for j in range(i + 1, n):
+            xj0, yj0, xj1, yj1 = rows[j][:4]
+            hj = yj1 - yj0
+            hh = max(hi, hj)
+            if yj0 - yi1 > 1.0 * hh:
+                if yj0 - yi1 > 3.0 * hi:
+                    break                      # далі рядки ще нижче (відсортовано за y)
                 continue
-        lines.append([w])
-    out = []
-    for ln in lines:
-        ln.sort(key=lambda x: x[1][0])
-        x0 = min(x[1][0] for x in ln)
-        y0 = min(x[1][1] for x in ln)
-        x1 = max(x[1][0] + x[1][2] for x in ln)
-        y1 = max(x[1][1] + x[1][3] for x in ln)
-        out.append((" ".join(x[0] for x in ln).strip(), (x0, y0, x1 - x0, y1 - y0)))
-    return [o for o in out if o[0]]
+            if min(hi, hj) < 0.6 * hh:
+                continue                       # інший кегль — інший блок (заголовок / текст)
+            over = min(xi1, xj1) - max(xi0, xj0)
+            if over > 0.3 * min(xi1 - xi0, xj1 - xj0) or (abs(xi0 - xj0) < 1.5 * hh and over > 0):
+                parent[find(j)] = find(i)
+    blocks: dict = {}
+    for i in range(n):
+        blocks.setdefault(find(i), []).append(rows[i])
+    order = sorted(blocks.values(), key=lambda b: (min(r[1] for r in b), min(r[0] for r in b)))
+    out: List[Line] = []
+    for blk in order:
+        for r in sorted(blk, key=lambda r: (r[1], r[0])):
+            text = " ".join(t for _, t in sorted(r[4], key=lambda q: q[0]))
+            out.append((text, (int(r[0]), int(r[1]), int(r[2] - r[0]), int(r[3] - r[1]))))
+    return out
 
 
 # ------------------------------------------------------------------ macOS Vision
@@ -69,31 +119,43 @@ def _mac_langs() -> List[str]:
 
 
 def _mac_ocr(img: np.ndarray) -> List[Line]:
+    import objc  # type: ignore
     import Vision  # type: ignore
     from Foundation import NSData  # type: ignore
     h, w = img.shape[:2]
-    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-    data = NSData.dataWithBytes_length_(buf.tobytes(), len(buf))
-    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-    req = Vision.VNRecognizeTextRequest.alloc().init()
-    req.setRecognitionLevel_(0)                      # VNRequestTextRecognitionLevelAccurate
-    req.setUsesLanguageCorrection_(True)
-    langs = [l for l in ("uk-UA", "ru-RU", "en-US") if l in _state["langs"]] or ["en-US"]
-    req.setRecognitionLanguages_(langs)
-    try:
-        req.setMinimumTextHeight_(0.008)
-    except Exception:
-        pass
-    handler.performRequests_error_([req], None)
     words: List[Line] = []
-    for obs in req.results() or []:
-        cands = obs.topCandidates_(1)
-        if not cands:
-            continue
-        text = str(cands[0].string())
-        bb = obs.boundingBox()                       # нормалізовано, початок — знизу зліва
-        x, y = bb.origin.x * w, (1.0 - bb.origin.y - bb.size.height) * h
-        words.append((text, (int(x), int(y), int(bb.size.width * w), int(bb.size.height * h))))
+    # сканування йде у фоновому потоці: без власного пулу тимчасові об'єкти (знімок у пам'яті)
+    # накопичувались би з кожним скануванням
+    with objc.autorelease_pool():
+        ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            raise RuntimeError("не вдалося підготувати знімок")
+        raw = buf.tobytes()
+        data = NSData.dataWithBytes_length_(raw, len(raw))
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(0)                      # VNRequestTextRecognitionLevelAccurate
+        req.setUsesLanguageCorrection_(True)
+        langs = [l for l in ("uk-UA", "ru-RU", "en-US") if l in _state["langs"]] or ["en-US"]
+        req.setRecognitionLanguages_(langs)
+        try:
+            req.setMinimumTextHeight_(0.004)             # дрібний текст (чат, субтитри) теж читаємо
+        except Exception:
+            pass
+        res = handler.performRequests_error_([req], None)
+        done = res[0] if isinstance(res, tuple) else res
+        if not done:
+            err = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            raise RuntimeError(f"Vision: {err.localizedDescription() if err is not None else 'помилка розпізнавання'}")
+        for obs in req.results() or []:
+            cands = obs.topCandidates_(1)
+            if not cands:
+                continue
+            text = str(cands[0].string())
+            bb = obs.boundingBox()                       # нормалізовано, початок — знизу зліва
+            x, y = bb.origin.x * w, (1.0 - bb.origin.y - bb.size.height) * h
+            words.append((text, (int(x), int(y), int(bb.size.width * w), int(bb.size.height * h))))
+        del handler, req, data
     return _group_lines(words)
 
 
@@ -101,12 +163,22 @@ def _mac_ocr(img: np.ndarray) -> List[Line]:
 _win_engine = None
 
 
+_win_tls = threading.local()
+
+
 def _win_init() -> None:
+    """COM для цього потоку (один раз на потік); якщо потік уже ініціалізований інакше — не чіпаємо."""
+    if getattr(_win_tls, "done", False):
+        return
+    _win_tls.done = True
     try:
         import winrt.runtime as rt  # type: ignore
         rt.init_apartment(rt.MTA)
     except Exception:
         pass
+
+
+_CYR_TAGS = ("uk", "ru", "be", "bg", "sr-cyrl", "mk", "kk")
 
 
 def _win_create():
@@ -116,15 +188,22 @@ def _win_create():
     from winrt.windows.globalization import Language  # type: ignore
     avail = [str(l.language_tag) for l in OcrEngine.available_recognizer_languages]
     _state["langs"] = avail
-    for tag in ("uk", "uk-UA", "ru", "ru-RU"):
-        lang = Language(tag)
-        if OcrEngine.is_language_supported(lang):
-            _win_engine = OcrEngine.try_create_from_language(lang)
-            if _win_engine is not None:
-                _state["cyrillic"] = True
-                return _win_engine
+    # спершу українська/російська, далі — будь-який встановлений пакет з кирилицею
+    tags = ["uk", "uk-UA", "ru", "ru-RU"] + [t for t in avail if t.lower().startswith(_CYR_TAGS)]
+    for tag in tags:
+        try:
+            lang = Language(tag)
+            if not OcrEngine.is_language_supported(lang):
+                continue
+            eng = OcrEngine.try_create_from_language(lang)
+        except Exception:
+            continue
+        if eng is not None:
+            _win_engine = eng
+            _state["cyrillic"] = True
+            return eng
     _win_engine = OcrEngine.try_create_from_user_profile_languages()
-    _state["cyrillic"] = any(t.lower().startswith(("ru", "uk", "bg", "sr-cyrl")) for t in avail)
+    _state["cyrillic"] = False
     return _win_engine
 
 
@@ -139,30 +218,47 @@ def _win_ocr(img: np.ndarray) -> List[Line]:
         raise RuntimeError("Windows OCR недоступний")
     h, w = img.shape[:2]
     lim = int(OcrEngine.max_image_dimension or 2600)
-    s = min(1.0, lim / float(max(h, w)))
-    small = cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA) if s < 1.0 else img
-    bgra = cv2.cvtColor(small, cv2.COLOR_BGR2BGRA)
+    # Windows OCR погано читає дрібний екранний шрифт (екрани зі 100–125% масштабом):
+    # збільшуємо знімок приблизно до 4K — помітно менше помилок у літерах
+    s = min(2.0, max(1.0, 3800.0 / float(max(h, w))))
+    s = min(s, lim / float(max(h, w)))
+    if abs(s - 1.0) < 0.05:
+        small = img
+    else:
+        small = cv2.resize(img, (int(w * s), int(h * s)),
+                           interpolation=cv2.INTER_CUBIC if s > 1.0 else cv2.INTER_AREA)
+        s = small.shape[1] / float(w)
+    bgra = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2BGRA))
     dw = DataWriter()
     dw.write_bytes(bgra.tobytes())
     buf = dw.detach_buffer()
-    bmp = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.BGRA8, bgra.shape[1], bgra.shape[0],
-                                                 BitmapAlphaMode.PREMULTIPLIED)
+    try:
+        bmp = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.BGRA8, bgra.shape[1], bgra.shape[0],
+                                                     BitmapAlphaMode.PREMULTIPLIED)
+    except TypeError:                # інша версія winrt: варіант без режиму альфа-каналу
+        bmp = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.BGRA8, bgra.shape[1], bgra.shape[0])
 
-    async def run():
-        return await eng.recognize_async(bmp)
+    op = eng.recognize_async(bmp)
+    res = None
+    getter = getattr(op, "get", None)
+    if callable(getter):                 # нові версії winrt: просте блокувальне очікування
+        try:
+            res = getter()
+        except Exception:
+            res = None
+            op = eng.recognize_async(bmp)
+    if res is None:
+        async def run():
+            return await op
 
-    res = asyncio.run(run())
+        res = asyncio.run(run())
+    # беремо окремі слова: рядки складаємо самі, бо система іноді зшиває в один рядок текст
+    # із сусідніх колонок (питання + чат поруч)
     words: List[Line] = []
     for line in res.lines:
-        ws = list(line.words)
-        if not ws:
-            continue
-        xs = [r.bounding_rect for r in ws]
-        x0 = min(r.x for r in xs) / s
-        y0 = min(r.y for r in xs) / s
-        x1 = max(r.x + r.width for r in xs) / s
-        y1 = max(r.y + r.height for r in xs) / s
-        words.append((str(line.text), (int(x0), int(y0), int(x1 - x0), int(y1 - y0))))
+        for wd in line.words:
+            r = wd.bounding_rect
+            words.append((str(wd.text), (int(r.x / s), int(r.y / s), int(r.width / s), int(r.height / s))))
     return _group_lines(words)
 
 
@@ -198,21 +294,12 @@ def _tess_ocr(img: np.ndarray) -> List[Line]:
         out = subprocess.run(["tesseract", p, "stdout", "-l", "+".join(langs), "--psm", "3", "tsv"],
                              capture_output=True, text=True, timeout=120).stdout
     words: List[Line] = []
-    rows = out.splitlines()[1:]
-    cur = {}
-    for r in rows:
+    for r in out.splitlines()[1:]:
         c = r.split("\t")
         if len(c) < 12 or not c[11].strip():
             continue
-        key = (c[2], c[3], c[4])          # блок, абзац, рядок
         x, y, w, h = map(int, c[6:10])
-        if key in cur:
-            t, (x0, y0, x1, y1) = cur[key]
-            cur[key] = (t + " " + c[11], (min(x0, x), min(y0, y), max(x1, x + w), max(y1, y + h)))
-        else:
-            cur[key] = (c[11], (x, y, x + w, y + h))
-    for t, (x0, y0, x1, y1) in cur.values():
-        words.append((t, (x0, y0, x1 - x0, y1 - y0)))
+        words.append((c[11], (x, y, w, h)))
     return _group_lines(words)
 
 
@@ -262,13 +349,37 @@ def usable() -> bool:
     return bool(st["backend"]) and bool(st["cyrillic"])
 
 
+_run_lock = threading.Lock()      # одне розпізнавання за раз (прогрів у фоні + сканування)
+
+
 def recognize(img: np.ndarray) -> List[Line]:
     st = status()
     b = st["backend"]
-    if b == "vision":
-        return _mac_ocr(img)
-    if b == "windows":
-        return _win_ocr(img)
-    if b == "tesseract":
-        return _tess_ocr(img)
+    with _run_lock:
+        if b == "vision":
+            return _mac_ocr(img)
+        if b == "windows":
+            return _win_ocr(img)
+        if b == "tesseract":
+            return _tess_ocr(img)
     raise RuntimeError("Розпізнавання тексту недоступне")
+
+
+def warm_up(sample_path: str = "") -> float:
+    """Перший виклик розпізнавання довгий (система завантажує модель — до ~10 с), тому робимо його
+    заздалегідь у фоні, на маленькому зразку. Повертає час у секундах; помилки не кидає."""
+    import time
+    t0 = time.perf_counter()
+    try:
+        if not status().get("backend"):
+            return 0.0
+        img = None
+        if sample_path and os.path.exists(sample_path):
+            img = cv2.imdecode(np.fromfile(sample_path, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            img = np.full((160, 900, 3), 255, np.uint8)
+            cv2.putText(img, "Warm up 123", (30, 100), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (20, 20, 20), 4, cv2.LINE_AA)
+        recognize(img)
+    except Exception:
+        pass
+    return time.perf_counter() - t0

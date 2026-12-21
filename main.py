@@ -37,17 +37,18 @@ def selftest() -> int:
         q_ok = bool(r) and r[0]["qid"] == it.qid
     ok = ok and q_ok
 
-    # розпізнавання тексту — лише звіт, на результат не впливає
+    # розпізнавання тексту на вбудованому зразку — лише звіт, на результат збірки не впливає
     ocr_line = ""
     try:
         from prepscan import ocr
         st_o = ocr.status()
-        img = np.full((260, 1500, 3), 255, np.uint8)
-        cv2.putText(img, "Classification of hypoxia by etiology", (30, 150), cv2.FONT_HERSHEY_SIMPLEX,
-                    1.6, (20, 20, 20), 3, cv2.LINE_AA)
-        txt = " ".join(t for t, _ in ocr.recognize(img)) if ocr.usable() else ""
-        ocr_line = (f" ocr={st_o.get('backend')} cyr={st_o.get('cyrillic')} langs={','.join(st_o.get('langs') or [])[:80]}"
-                    f" read='{txt[:60]}' err={st_o.get('error') or '-'}")
+        img = cv2.imdecode(np.fromfile(os.path.join(bundled_data_dir(), "ui", "ocr_test.png"), np.uint8),
+                           cv2.IMREAD_COLOR)
+        lines = [t for t, _ in ocr.recognize(img)] if st_o.get("backend") else []
+        hit = bool(bank) and any(m["qid"] == "1-13.2" for m in bank.match(lines))
+        ocr_line = (f" ocr={st_o.get('backend')} cyr={st_o.get('cyrillic')} ocr_match={hit}"
+                    f" langs={','.join(st_o.get('langs') or [])[:60]}"
+                    f" read='{' / '.join(lines)[:90]}' err={st_o.get('error') or '-'}")
     except Exception as e:  # noqa: BLE001
         ocr_line = f" ocr_exc={e!r}"[:200]
     line = (f"selftest v{__version__}: updates={updater.mode_text()} bundled_index={os.path.exists(bundled)} "

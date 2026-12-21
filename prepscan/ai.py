@@ -193,8 +193,15 @@ def _post(body: Dict, api_key: str, timeout: float) -> Dict:
                                           "anthropic-version": "2023-06-01",
                                           "content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
-            return json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e0:
+            if e0.code not in (500, 502, 503, 529):
+                raise
+            time.sleep(1.5)                  # сервер перевантажений — одна повторна спроба
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
+                return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:
             msg = json.loads(e.read().decode("utf-8")).get("error", {}).get("message", "")
@@ -208,6 +215,8 @@ def _post(body: Dict, api_key: str, timeout: float) -> Dict:
             raise RuntimeError(f"Модель «{model}» недоступна. Оберіть іншу в налаштуваннях.")
         if e.code == 429:
             raise RuntimeError("Перевищено ліміт запитів до ШІ. Спробуйте трохи пізніше.")
+        if e.code in (500, 502, 503, 529):
+            raise RuntimeError("Сервер ШІ перевантажений. Спробуйте ще раз за хвилину.")
         raise RuntimeError(f"Помилка ШІ ({e.code}): {msg}".strip())
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise RuntimeError(f"Немає з'єднання з ШІ: {getattr(e, 'reason', e)}")
@@ -242,6 +251,7 @@ Q_SYSTEM_TMPL = """Ти — викладач патофізіології сто
 - Інакше дай стислу, але повну відповідь, яку можна сказати усно: 3–8 пунктів, кожен з нового рядка, починаючи з «- »; точні терміни, ключові слова можна виділити **так**. Українською.
 - Тест з варіантами відповідей: у "choice" — правильний варіант (літера і текст), у "answer" — 1–2 речення, чому саме він.
 - Питання, вже знайдені в базі (перелік дасть студент), не повторюй.
+- Не більше 6 питань за раз; якщо їх більше — візьми ті, що схожі на екзаменаційні.
 - Якщо питань немає — {"items":[]}.
 
 Відповідай ТІЛЬКИ валідним JSON без markdown:
@@ -251,20 +261,68 @@ Q_SYSTEM_TMPL = """Ти — викладач патофізіології сто
 {catalog}"""
 
 
+_QID = re.compile(r"(\d)\s*[-–—·:/]\s*(\d{1,3}(?:\.\d{1,2})?)")
+
+
+def _json_objects(text: str) -> List[Dict]:
+    """Усі цілі об'єкти {...} найглибшого рівня з тексту (навіть якщо JSON обірвано на півслові)."""
+    out: List[Dict] = []
+    depth, start, in_str, esc = 0, -1, False, False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                try:
+                    obj = json.loads(text[start:i + 1])
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    pass
+                start = -1
+    return out
+
+
 def _parse_q(text: str) -> List[Dict]:
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     a, b = text.find("{"), text.rfind("}")
-    if a < 0 or b < 0:
+    if a < 0:
         raise ValueError("no json")
-    data = json.loads(text[a:b + 1])
+    raw: Optional[List] = None
+    try:
+        data = json.loads(text[a:b + 1])
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            raw = data["items"]
+    except Exception:
+        pass
+    if raw is None:
+        # відповідь обірвалася (ліміт довжини) або має зайвий текст — беремо цілі елементи списку
+        k = text.find("[", a)
+        raw = _json_objects(text[k + 1:]) if k >= 0 else []
+        if not raw and '"items"' not in text:
+            raise ValueError("bad json")
     out = []
-    for it in (data.get("items", []) if isinstance(data, dict) else []):
+    for it in raw:
         if not isinstance(it, dict) or not str(it.get("question", "")).strip():
             continue
         db = it.get("db")
         ch = it.get("choice")
+        m = _QID.search(str(db)) if db not in (None, "", "null") else None
         out.append({"question": str(it.get("question", "")).strip(),
-                    "db": str(db).strip() if db not in (None, "", "null") else None,
+                    "db": f"{m.group(1)}-{m.group(2)}" if m else None,
                     "choice": str(ch).strip() if ch not in (None, "", "null") else None,
                     "answer": str(it.get("answer", "") or "").strip()})
     return out
@@ -280,7 +338,7 @@ def answer_questions(api_key: str, model: str, catalog: str, *, text: Optional[s
     t0 = time.perf_counter()
     content: List[Dict] = []
     if text:
-        content.append({"type": "text", "text": "Текст з мого екрана:\n<<<\n" + text[:7000] + "\n>>>"})
+        content.append({"type": "text", "text": "Текст з мого екрана (рядки в порядку читання):\n<<<\n" + text[:12000] + "\n>>>"})
     if img_bgr is not None:
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                     "data": _encode(img_bgr, 1800)}})
@@ -290,7 +348,7 @@ def answer_questions(api_key: str, model: str, catalog: str, *, text: Optional[s
     content.append({"type": "text", "text": tail})
     body = {
         "model": model,
-        "max_tokens": 2200,
+        "max_tokens": 3200,
         "system": [{"type": "text", "text": Q_SYSTEM_TMPL.replace("{catalog}", catalog),
                     "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": content}],

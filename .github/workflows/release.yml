@@ -57,7 +57,9 @@ jobs:
 
       - name: Перевірка зібраної програми
         run: |
-          HOME="$RUNNER_TEMP/home" ./dist/Preparaty.app/Contents/MacOS/Preparaty --selftest
+          OUT="$(HOME="$RUNNER_TEMP/home" ./dist/Preparaty.app/Contents/MacOS/Preparaty --selftest)"
+          echo "$OUT"
+          echo "::notice title=selftest macOS $(uname -m)::$(echo "$OUT" | tail -1)"
 
       - name: Підпис
         env:
@@ -147,7 +149,11 @@ jobs:
           $env:PREP_SELFTEST_OUT = $out
           $env:APPDATA = Join-Path $env:RUNNER_TEMP "appdata"
           $p = Start-Process -FilePath "dist\Preparaty\Preparaty.exe" -ArgumentList "--selftest" -Wait -PassThru
-          if (Test-Path $out) { Get-Content $out }
+          if (Test-Path $out) {
+            $l = (Get-Content $out -Raw -Encoding utf8).Trim()
+            Write-Host $l
+            Write-Host "::notice title=selftest Windows::$l"
+          }
           if ($p.ExitCode -ne 0) { throw "selftest завершився з кодом $($p.ExitCode)" }
 
       - name: Інсталятор (Inno Setup)

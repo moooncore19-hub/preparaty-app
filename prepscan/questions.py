@@ -1,12 +1,13 @@
 """База теоретичних питань і пошук їх у тексті з екрана (стійкий до помилок OCR)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 # --------------------------------------------------------------------------- нормалізація
 # латинські двійники кирилиці (OCR часто їх плутає) → кирилиця
@@ -59,10 +60,6 @@ def stems(text: str, keep_stop: bool = False) -> List[str]:
     return out
 
 
-def _del1(s: str) -> List[str]:
-    return [s[:i] + s[i + 1:] for i in range(len(s))]
-
-
 _CHEAP_SUB = {frozenset(p) for p in ("юи", "щц", "щш", "пн", "ин", "лд", "ьи")}
 
 
@@ -106,6 +103,17 @@ def _lev(a: str, b: str, lim: int) -> int:
             return lim + 1
         prev = cur
     return prev[-1]
+
+
+_LEAD_NUM = re.compile(r"^\W{0,3}(\d{1,3})(?:\s?[\.,]\s?(\d{1,2}))?\s?[\.\)]?(?=\s+\D|\s*$)")
+
+
+def lead_number(line: str) -> Optional[str]:
+    """Номер на початку рядка: «13.2. Класифікація…» → «13.2», «7) Шок» → «7»."""
+    m = _LEAD_NUM.match(line)
+    if not m:
+        return None
+    return f"{int(m.group(1))}.{int(m.group(2))}" if m.group(2) else str(int(m.group(1)))
 
 
 # --------------------------------------------------------------------------- база
@@ -157,11 +165,14 @@ class QuestionBank:
         return "\n".join(rows)
 
     # ------------------------------------------------------------------ пошук
-    def match(self, lines: Sequence[str], max_results: int = 6) -> List[Dict]:
-        """lines — рядки тексту з екрана згори донизу. Повертає [{qid, score, line, kind}]."""
+    def match(self, lines: Sequence[str], max_results: int = 12, with_hidden: bool = False) -> List[Dict]:
+        """lines — рядки тексту з екрана в порядку читання. Повертає [{qid, score, line, span, kind}].
+        with_hidden=True — разом із заголовками питань, які не показуються окремо (позначка "hidden"),
+        бо на екрані є їхні підпитання: потрібні, щоб знати, які рядки вже «розпізнані»."""
         L = [stems(t) for t in lines]
         if not any(L):
             return []
+        nums = [lead_number(t) for t in lines]
         # індекс: стем → рядки; нечіткий збіг — серед слів з тією самою першою літерою
         exact: Dict[str, set] = {}
         by_first: Dict[str, List[str]] = {}
@@ -173,15 +184,30 @@ class QuestionBank:
                         by_first.setdefault(w[0], []).append(w)
                 exact[w].add(i)
 
-        def where(s: str) -> set:
-            r = set(exact.get(s, ()))
+        vocab = self.idf
+
+        def where(s: str) -> Dict[int, float]:
+            """Рядки, де є стем s, з якістю збігу: 1.0 — точний, 0.92 — інше закінчення, 0.8 — помилка OCR."""
+            r: Dict[int, float] = {i: 1.0 for i in exact.get(s, ())}
             if len(s) >= 5:
                 for w in by_first.get(s[0], ()):
-                    if w != s and _close(s, w):
-                        r |= exact[w]
+                    if w == s or not _close(s, w):
+                        continue
+                    sa, sb = (s, w) if len(s) <= len(w) else (w, s)
+                    if sb.startswith(sa):
+                        q = 0.92
+                    elif w in vocab:
+                        # слово прочитане правильно — це ІНШИЙ термін бази («гіпо…» ≠ «гіпер…»,
+                        # «нефротичний» ≠ «нефритичний»), а не помилка розпізнавання
+                        continue
+                    else:
+                        q = 0.8
+                    for i in exact[w]:
+                        if r.get(i, 0.0) < q:
+                            r[i] = q
             return r
 
-        cache: Dict[str, set] = {}
+        cache: Dict[str, Dict[int, float]] = {}
         found = []
         n = len(L)
         for it in self.items:
@@ -199,8 +225,11 @@ class QuestionBank:
             best = (0.0, -1, 0)
             for i in sorted(cand_lines):
                 for span in (1, 2, 3):
-                    win = set(range(i, min(n, i + span)))
-                    cov = sum(self.idf[s] for s, lc in zip(it.st, locs) if lc & win) / w_tot
+                    win = range(i, min(n, i + span))
+                    cov = sum(self.idf[s] for s, lc in zip(it.st, locs) if any(j in lc for j in win)) / w_tot
+                    # рядок починається з номера саме цього питання — сильна підказка
+                    if nums[i] == it.number:
+                        cov += 1e-6
                     if cov > best[0] + 1e-9:
                         best = (cov, i, span)
             cov, i, span = best
@@ -210,10 +239,26 @@ class QuestionBank:
             rng = range(i, min(n, i + span))
             win_words = sum(len(L[j]) for j in rng)
             # «чистота»: яка частка слів вікна належить формулюванню (питання зазвичай стоїть окремо)
-            hit_words = sum(1 for j in rng for w in L[j] if any(_close(w, s_) for s_ in it.st))
+            extra_w = 0.0
+            hit_words = 0
+            for j in rng:
+                for w in L[j]:
+                    if any(_close(w, s_) for s_ in it.st):
+                        hit_words += 1
+                    else:
+                        extra_w += self.idf.get(w, 3.0)
             purity = min(1.0, hit_words / max(1, win_words))
+            numbered = nums[i] == it.number
+            if numbered:
+                # номер збігся: досить більшої частини (за вагою) слів — рятує рядки з помилками OCR
+                if k <= 2:
+                    ok = cov >= 0.6 and win_words <= k + 3 and span == 1
+                elif k == 3:
+                    ok = cov >= 0.6 and span <= 2 and win_words <= 3 * k + 4 and purity >= 0.3
+                else:
+                    ok = cov >= 0.55 and win_words <= 3 * k + 8 and purity >= 0.3
             # короткі формулювання (1–2 стеми) — лише якщо рядок майже ними й вичерпується
-            if k <= 2:
+            elif k <= 2:
                 ok = cov >= 0.999 and win_words <= k + 3 and span == 1
             elif k == 3:
                 ok = cov >= 0.999 and span <= 2 and win_words <= 3 * k + 4 and purity >= 0.5
@@ -221,12 +266,21 @@ class QuestionBank:
                 need = 0.8 if k <= 5 else 0.72
                 ok = cov >= need and win_words <= 3 * k + 8 and purity >= 0.45
             if ok:
-                found.append({"qid": it.qid, "score": round(cov, 3), "line": i, "span": span,
-                              "weight": w_tot * cov, "kind": "sub" if it.sub else "question"})
+                # наскільки формулювання і рядок збігаються як множини слів (з вагами):
+                # точне й повне формулювання перемагає і довше «частково схоже», і коротше «вкладене»
+                got = sum(self.idf[s] * max((lc.get(j, 0.0) for j in rng), default=0.0)
+                          for s, lc in zip(it.st, locs))
+                sim = got / (w_tot + extra_w)
+                found.append({"qid": it.qid, "score": round(min(cov, 1.0), 3), "line": i, "span": span,
+                              "weight": got, "sim": sim * (1.5 if numbered else 1.0),
+                              "kind": "sub" if it.sub else "question",
+                              # короткий заголовок теми всередині довшого рядка: картку показуємо,
+                              # але сам рядок може бути окремим питанням (його ще може розібрати ШІ)
+                              "loose": k <= 2 and win_words > hit_words})
         if not found:
             return []
-        # один рядок — одне питання: лишаємо найважче (найспецифічніше) формулювання
-        found.sort(key=lambda r: (-r["weight"], -r["score"], r["kind"] != "sub"))
+        # один рядок — одне питання: лишаємо формулювання, що найточніше збігається з рядком
+        found.sort(key=lambda r: (-round(r["sim"], 3), -r["weight"], r["kind"] != "sub"))
         taken_lines: set = set()
         out = []
         for r in found:
@@ -235,9 +289,16 @@ class QuestionBank:
                 continue
             taken_lines |= span
             out.append(r)
-        # підпитання + його батьківське питання → лишаємо обидва, але батька після
+        # заголовок питання разом з його ж підпитаннями — лишаємо тільки підпитання (без дубля)
+        with_subs = {id(self.by_id[r["qid"]].parent) for r in out if r["kind"] == "sub"}
+        for r in out:
+            if r["kind"] != "sub" and id(self.by_id[r["qid"]].parent) in with_subs:
+                r["hidden"] = True
         out.sort(key=lambda r: r["line"])
-        return out[:max_results]
+        shown = [r for r in out if not r.get("hidden")][:max_results]
+        if with_hidden:
+            return shown + [r for r in out if r.get("hidden")]
+        return shown
 
 
 # --------------------------------------------------------------------------- евристики
@@ -250,16 +311,20 @@ _Q_START = tuple(fold(w) for w in (
 _OPT = re.compile(r"^\s*[\(\[]?(?:[A-Ea-eАБВГДЕСОабвгдесо]|[1-5])\s*[\.\)\]]\s*\S")
 
 
+_QMARK = re.compile(r"[^\W\d_][»\"”)\]]?\s?\?(?:\s|$)")
+_CYR_WORD = re.compile(r"[а-яіїєґё]{2,}", re.I)
+
+
 def question_lines(lines: Sequence[str]) -> List[int]:
-    """Індекси рядків, схожих на питання (знак питання або питальне/наказове слово на початку)."""
+    """Індекси рядків, схожих на питання: знак питання після слова або питальне/наказове слово на початку.
+    Адреси сайтів («…/watch?v=…») і рядки без кирилиці не рахуються."""
     out = []
     for i, t in enumerate(lines):
         s = t.strip()
-        if len(_WORD.findall(fold(s))) < 3:
+        if len(_WORD.findall(fold(s))) < 3 or len(_CYR_WORD.findall(s)) < 2:
             continue
-        f = fold(s)
-        f = re.sub(r"^[\d\.\)\s№-]+", "", f)
-        if s.rstrip().endswith("?") or f.startswith(_Q_START):
+        f = re.sub(r"^[\d\.\)\s№-]+", "", fold(s))
+        if _QMARK.search(s) or f.startswith(_Q_START):
             out.append(i)
     return out
 
@@ -273,17 +338,57 @@ def numbered_lines(lines: Sequence[str]) -> List[int]:
             if _NUM.match(t) and len(_WORD.findall(fold(t))) >= 3 and not t.rstrip().endswith((".", ":", ";", ","))]
 
 
+_OPT_DIGIT = re.compile(r"^\s*[\(\[]?[1-5]\s*[\.\)\]]\s*\S")
+
+
+def mcq_lines(lines: Sequence[str]) -> List[int]:
+    """Рядки тесту з варіантами відповідей: ≥3 варіанти (A. … / а) …) у межах 8 рядків, разом із умовою
+    (до 3 рядків перед першим варіантом). Варіанти з цифрами (1. 2. 3.) — лише якщо перед ними є питання:
+    звичайний нумерований список тестом не вважається."""
+    letter = [i for i, t in enumerate(lines) if _OPT.match(t) and not _OPT_DIGIT.match(t)]
+    digit = [i for i, t in enumerate(lines) if _OPT_DIGIT.match(t)]
+    ql = set(question_lines(lines))
+    out: set = set()
+
+    def blocks(idx: List[int]):
+        k = 0
+        while k + 2 < len(idx):
+            if idx[k + 2] - idx[k] <= 8:
+                e = k + 2
+                while e + 1 < len(idx) and idx[e + 1] - idx[e] <= 3:
+                    e += 1
+                yield idx[k], idx[e]
+                k = e + 1
+            else:
+                k += 1
+
+    def head(a: int) -> int:
+        """Початок умови тесту: найближчий питальний рядок у межах 3 над варіантами, інакше 2 рядки."""
+        qs = [i for i in range(max(0, a - 3), a) if i in ql]
+        return qs[0] if qs else max(0, a - 2)
+
+    for a, b in blocks(letter):
+        heads = {lines[i].strip().lstrip("([")[:1].lower() for i in letter if a <= i <= b}
+        if len(heads) >= 2:                       # «а) … а) … а) …» — не варіанти
+            out |= set(range(head(a), b + 1))
+    for a, b in blocks(digit):
+        if any(i in ql for i in range(max(0, a - 3), a)):
+            out |= set(range(head(a), b + 1))
+    return sorted(out)
+
+
 def has_mcq(lines: Sequence[str]) -> bool:
-    """Тест з варіантами відповідей: щонайменше 3 рядки-варіанти (A. … / а) …) у межах 10 рядків."""
-    idx = [i for i, t in enumerate(lines) if _OPT.match(t)]
-    return any(idx[k + 2] - idx[k] <= 10 for k in range(len(idx) - 2))
+    return bool(mcq_lines(lines))
 
 
 def text_key(lines: Sequence[str]) -> str:
-    """Ключ для кешу відповідей ШІ: стемовані питальні рядки (стійко до дрібних змін екрана)."""
-    idx = question_lines(lines)
+    """Ключ для кешу відповідей ШІ: відбиток рядків-питань (питальні, пронумеровані, тести).
+    Стійкий до дрібних змін решти екрана (годинник, чат); якщо таких рядків немає — увесь текст."""
+    idx = sorted(set(question_lines(lines)) | set(numbered_lines(lines)) | set(mcq_lines(lines)))
     pick = [lines[i] for i in idx] or list(lines)
-    return " ".join(" ".join(stems(t)) for t in pick)[:2000]
+    rows = [" ".join(stems(t, keep_stop=True)) for t in pick]
+    body = "\n".join(r for r in rows if r)
+    return hashlib.sha1(body.encode("utf-8")).hexdigest()
 
 
 def load_bank(folder: str) -> Optional[QuestionBank]:

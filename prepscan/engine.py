@@ -1,17 +1,21 @@
 """Фоновий потік: індексація, знімок екрана, пошук, ШІ-здогадка."""
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import threading
+from collections import deque
 import time
 import traceback
 from typing import Dict, List, Optional
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
 from . import ai, ocr
-from .questions import QuestionBank, has_mcq, load_bank, numbered_lines, question_lines, text_key
+from .questions import QuestionBank, load_bank, mcq_lines, numbered_lines, question_lines, text_key
 from .aiguard import AIGuard, NOVEL_FRAC, UNCHANGED_FRAC, diff_frac, is_blank, signature
 
 SMALL_CHANGE_RESCAN = 5.0
@@ -22,6 +26,12 @@ from .matcher import QUERY_MAX_SIDE, Matcher
 from .paths import bundled_data_dir, index_cache_path
 
 AI_SKIP_TEXT = {"idle": "ШІ на паузі: немає активності", "seen": ""}
+
+
+def _has_content(img: np.ndarray) -> bool:
+    """Чи є на знімку хоч щось, крім рівного фону (текст на білому аркуші — теж «щось»)."""
+    g = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (480, 300), interpolation=cv2.INTER_AREA)
+    return float((cv2.absdiff(g, np.full_like(g, int(np.median(g)))) > 20).mean()) > 0.0005
 
 
 class Engine(QObject):
@@ -35,6 +45,7 @@ class Engine(QObject):
     q_result = Signal(dict)
     q_ai_result = Signal(dict)
     q_ai_error = Signal(int, str)
+    q_check = Signal(bool, str)          # перевірка розпізнавання тексту: вдалося, пояснення
 
     def __init__(self) -> None:
         super().__init__()
@@ -50,8 +61,13 @@ class Engine(QObject):
         self._q_catalog = ""
         self._q_last_sig: Optional[np.ndarray] = None
         self._q_last_t = 0.0
-        self._q_cache: Dict[str, Dict] = {}
-        self._q_sent: set = set()
+        self._q_cache: Dict[str, Dict] = {}          # ключ → відповідь ШІ
+        self._q_inflight: Dict[str, int] = {}        # ключ → кадр, якому показати відповідь
+        self._q_img_keys: deque = deque(maxlen=40)   # (відбиток екрана, ключ) — коли текст не читається
+        self._q_lock = threading.Lock()
+        self._q_err_until = 0.0                      # авто: пауза після помилки ШІ
+        self._q_img_last_t = 0.0                     # авто: останній знімок, відправлений у ШІ
+        self._q_img_sent: deque = deque(maxlen=40)   # відбитки екранів, уже відправлених у ШІ знімком
 
     # ------------------------------------------------------------ база
     @Slot(str)
@@ -88,19 +104,51 @@ class Engine(QObject):
                 return
             self._q_catalog = self.bank.catalog()
             self.q_ready.emit(len(self.bank.questions), self.bank.n_subs, ocr.status_text())
+            # прогрів розпізнавання в окремому потоці: перше сканування не «висить», а база
+            # препаратів тим часом завантажується як звичайно
+            sample = os.path.join(bundled_data_dir(), "ui", "ocr_test.png")
+            threading.Thread(target=ocr.warm_up, args=(sample,), daemon=True, name="ocr-warmup").start()
         except Exception as e:
             traceback.print_exc()
             self.q_ready.emit(0, 0, f"Помилка бази питань: {e}")
 
-    def _grab(self, job: Dict):
+    @Slot()
+    def check_ocr(self) -> None:
+        """Перевірка розпізнавання на вбудованому зразку (кнопка в налаштуваннях)."""
+        try:
+            st = ocr.status()
+            if not st.get("backend"):
+                self.q_check.emit(False, ocr.status_text())
+                return
+            p = os.path.join(bundled_data_dir(), "ui", "ocr_test.png")
+            img = cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_COLOR)
+            t0 = time.perf_counter()
+            lines = [t for t, _ in ocr.recognize(img)]
+            dt = time.perf_counter() - t0
+            ok = bool(self.bank) and any(m["qid"] == "1-13.2" for m in self.bank.match(lines))
+            read = " / ".join(lines)[:170] or "нічого"
+            if ok:
+                self.q_check.emit(True, f"Працює ({dt:.1f} с). Прочитано: «{read}»")
+            else:
+                self.q_check.emit(False, f"Питання зі зразка не впізнано. Прочитано: «{read}»")
+        except Exception as e:
+            traceback.print_exc()
+            self.q_check.emit(False, f"Помилка розпізнавання: {type(e).__name__}: {e}")
+
+    def _grab(self, job: Dict, neutral: bool = False):
+        """Знімок екрана із зафарбованим власним вікном. neutral=True — зафарбовуємо кольором фону
+        екрана, а не чорним: великий чорний прямокутник заважає розпізнаванню тексту поруч."""
         self.capturer.method = job.get("capture", "auto")
         shot = self.capturer.grab(job["rect"])
         img = shot.image
+        fill = 0
+        if neutral and job.get("masks"):
+            fill = np.median(img[::16, ::16].reshape(-1, img.shape[2]), axis=0).astype(img.dtype)
         rx, ry = job["rect"][0], job["rect"][1]
         for (x, y, w, h) in job.get("masks", []):
             x, y = int((x - rx) * shot.scale), int((y - ry) * shot.scale)
             w, h = int(w * shot.scale), int(h * shot.scale)
-            img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] = 0
+            img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] = fill
         return shot, img
 
     # ------------------------------------------------------------ питання
@@ -112,7 +160,7 @@ class Engine(QObject):
         try:
             auto = bool(job.get("auto"))
             t0 = time.perf_counter()
-            shot, img = self._grab(job)
+            shot, img = self._grab(job, neutral=True)
             sig = signature(img)
             frac = diff_frac(sig, self._q_last_sig)
             unchanged = frac < UNCHANGED_FRAC or (
@@ -126,6 +174,7 @@ class Engine(QObject):
             self._frame += 1
             frame = self._frame
             texts: List[str] = []
+            raw_lines: List[str] = []      # текст без кирилиці: для пошуку не годиться, але видно зміну екрана
             ocr_ok = ocr.usable()
             ocr_err = ""
             if ocr_ok:
@@ -134,49 +183,76 @@ class Engine(QObject):
                 except Exception as e:
                     traceback.print_exc()
                     ocr_ok, ocr_err = False, str(e)
-            matches = self.bank.match(texts) if texts else []
+            found = self.bank.match(texts, with_hidden=True) if texts else []
+            matches = [m for m in found if not m.get("hidden")]
             res = {"frame": frame, "matches": matches, "time": time.perf_counter() - t0, "auto": auto,
                    "ocr": ocr_ok, "ocr_error": ocr_err, "n_lines": len(texts), "ai_pending": False}
             ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
             covered = set()
-            for m in matches:
-                covered |= set(range(m["line"], m["line"] + m["span"]))
+            for m in found:
+                if not m.get("loose"):
+                    covered |= set(range(m["line"], m["line"] + m["span"]))
             qlines = [i for i in question_lines(texts) if i not in covered]
-            mcq = has_mcq(texts)
+            mcq = bool(mcq_lines(texts))
             want = False
+            by_image = False
             if not ocr_ok:
-                want = not auto or (job.get("ai_in_auto") and not is_blank(img) and frac >= NOVEL_FRAC)
+                # текст не читається — питання може прочитати тільки ШІ зі знімка
+                by_image = True
+                want = _has_content(img) and (not auto or bool(job.get("ai_in_auto")))
             elif auto:
                 want = bool(job.get("ai_in_auto")) and bool(qlines or mcq)
+            elif not texts:
+                # розпізнавання не знайшло жодного рядка на непорожньому екрані — хай подивиться ШІ
+                by_image = True
+                want = _has_content(img)
             else:
                 nlines = [i for i in numbered_lines(texts) if i not in covered]
                 want = bool(qlines or mcq or nlines or not matches)
             if want and not ai_ok:
-                res["ai_hint"] = bool(qlines or mcq or not matches)
+                res["ai_hint"] = True
                 want = False
             if want and auto:
                 idle_limit = float(job.get("idle_pause_min", 10)) * 60.0
                 if idle_limit > 0 and seconds_since_input() > idle_limit:
                     res["ai_note"] = AI_SKIP_TEXT["idle"]
                     want = False
+                elif time.monotonic() < self._q_err_until:
+                    want = False                              # щойно була помилка ШІ — не спамимо запитами
             cached = None
             if want:
                 known = [m["qid"] for m in matches]
-                if ocr_ok and texts:
+                if not by_image:
                     key = "t:" + text_key(texts)
                     payload = {"text": "\n".join(texts)}
                 else:
-                    key = "i:" + sig.tobytes().hex()[:64]
+                    if not ocr_ok and not ocr_err and ocr.status().get("backend"):
+                        try:
+                            raw_lines = [t for t, _ in ocr.recognize(img)]
+                        except Exception:
+                            raw_lines = []
+                    key = self._q_img_key(img, sig, raw_lines, frame, auto)
                     payload = {"img": img.copy()}
-                if key in self._q_cache:
-                    cached = dict(self._q_cache[key], frame=frame, cached=True, time=0.0)
-                    res["ai_pending"] = True
-                elif key in self._q_sent and auto:
-                    pass                                      # уже питали — відповідь ще в дорозі
-                else:
-                    self._q_sent.add(key)
+                send = False
+                with self._q_lock:
+                    if key in self._q_cache:
+                        cached = dict(self._q_cache[key], frame=frame, cached=True, time=0.0)
+                    elif key in self._q_inflight:
+                        self._q_inflight[key] = frame         # запит уже в дорозі — покажемо цьому кадру
+                    elif by_image and auto and (
+                            time.monotonic() - self._q_img_last_t < 20.0
+                            or any(diff_frac(sig, s0) < NOVEL_FRAC for s0 in self._q_img_sent)):
+                        # авто: знімок у ШІ — лише для справді нового екрана і не частіше ніж раз на 20 с
+                        want = False
+                    else:
+                        self._q_inflight[key] = frame
+                        send = True
+                        if by_image:
+                            self._q_img_last_t = time.monotonic()
+                            self._q_img_sent.append(sig)
+                res["ai_pending"] = want
+                if send:
                     self.guard.session_calls += 1
-                    res["ai_pending"] = True
                     threading.Thread(target=self._run_q_ai, daemon=True,
                                      args=(frame, key, payload, known, job["api_key"], job["model"])).start()
             self.q_result.emit(res)
@@ -186,18 +262,49 @@ class Engine(QObject):
             traceback.print_exc()
             self.q_result.emit({"skipped": True, "reason": "error", "error": str(e)})
 
+    def _q_img_key(self, img: np.ndarray, sig: np.ndarray, raw_lines: List[str], frame: int, auto: bool) -> str:
+        """Ключ кешу, коли питання читає ШІ зі знімка.
+        Якщо розпізнавання дає хоч якийсь текст (без кирилиці — «кракозябри») — ключем є довгі рядки
+        цього тексту: вони змінюються разом з питанням і не залежать від камер Zoom чи курсора.
+        Інакше — відбиток екрана: дрібний (текст займає мало пікселів) для ручного сканування,
+        грубий в авто-режимі (щоб рух на екрані не запускав платні запити)."""
+        long = [re.sub(r"[\W\d_]+", "", t).lower() for t in raw_lines if len(t.split()) >= 4]
+        long = [t for t in long if len(t) >= 12]
+        if long:
+            return "g:" + hashlib.sha1("\n".join(long).encode("utf-8")).hexdigest()
+        fine = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (256, 160), interpolation=cv2.INTER_AREA)
+        best, best_d = None, 1.0
+        for s0, f0, k0 in self._q_img_keys:
+            if auto:
+                d = diff_frac(sig, s0)
+                same = d < NOVEL_FRAC
+            else:
+                d = float((cv2.absdiff(fine, f0) > 10).mean())
+                same = d < 0.003
+            if same and d < best_d:
+                best, best_d = k0, d
+        if best is not None:
+            return best
+        key = f"i:{frame}"
+        self._q_img_keys.append((sig, fine, key))
+        return key
+
     def _run_q_ai(self, frame: int, key: str, payload: Dict, known: List[str], api_key: str, model: str) -> None:
         try:
             r = ai.answer_questions(api_key, model, self._q_catalog, text=payload.get("text"),
                                     img_bgr=payload.get("img"), known=known)
             self.guard.add_cost(r.get("cost", 0.0))
-            self._q_cache[key] = {"items": r["items"], "mode": r.get("mode")}
-            if len(self._q_cache) > 200:
-                self._q_cache.pop(next(iter(self._q_cache)))
+            with self._q_lock:
+                self._q_cache[key] = {"items": r["items"], "mode": r.get("mode")}
+                if len(self._q_cache) > 200:
+                    self._q_cache.pop(next(iter(self._q_cache)))
+                frame = self._q_inflight.pop(key, frame)
             r["frame"] = frame
             self.q_ai_result.emit(r)
         except Exception as e:
-            self._q_sent.discard(key)
+            with self._q_lock:
+                frame = self._q_inflight.pop(key, frame)
+            self._q_err_until = time.monotonic() + 60.0
             self.q_ai_error.emit(frame, str(e))
         finally:
             self.usage.emit(self.guard.session_calls, self.guard.session_cost)
