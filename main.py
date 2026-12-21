@@ -46,11 +46,21 @@ def selftest() -> int:
                            cv2.IMREAD_COLOR)
         lines = [t for t, _ in ocr.recognize(img)] if st_o.get("backend") else []
         hit = bool(bank) and any(m["qid"] == "1-13.2" for m in bank.match(lines))
-        ocr_line = (f" ocr={st_o.get('backend')} cyr={st_o.get('cyrillic')} ocr_match={hit}"
-                    f" langs={','.join(st_o.get('langs') or [])[:60]}"
-                    f" read='{' / '.join(lines)[:90]}' err={st_o.get('error') or '-'}")
+        # другий зразок — як у Word: великий масштаб, червоні хвилясті підкреслення перевірки правопису
+        img2 = cv2.imdecode(np.fromfile(os.path.join(bundled_data_dir(), "ui", "ocr_test2.png"), np.uint8),
+                            cv2.IMREAD_COLOR)
+        lines2 = [t for t, _ in ocr.recognize(img2)] if st_o.get("backend") else []
+        got2 = sorted({m["qid"] for m in bank.match(lines2)}) if bank else []
+        st_o = ocr.status()
+        import platform
+        osn = ("macOS " + platform.mac_ver()[0]) if sys.platform == "darwin" else platform.platform()
+        ocr_line = (f" os={osn} ocr={st_o.get('backend')} cyr={st_o.get('cyrillic')} ocr_match={hit}"
+                    f" word_like={','.join(got2) or 'none'}"
+                    f" used={st_o.get('used') or '-'} langs={','.join(st_o.get('langs') or [])}"
+                    f" read='{' / '.join(lines)[:90]}' read2='{' / '.join(lines2)[:160]}'"
+                    f" err={st_o.get('error') or '-'}")
     except Exception as e:  # noqa: BLE001
-        ocr_line = f" ocr_exc={e!r}"[:200]
+        ocr_line = f" ocr_error={type(e).__name__}: {e}"
     line = (f"selftest v{__version__}: updates={updater.mode_text()} bundled_index={os.path.exists(bundled)} "
             f"entries={len(db.entries)} match={ok} questions={len(bank.items) if bank else 0}/{q_ok} "
             f"time={st.get('time', 0):.2f}s" + ocr_line)

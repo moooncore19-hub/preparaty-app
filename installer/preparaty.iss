@@ -49,3 +49,12 @@ Name: "{autodesktop}\Препарати"; Filename: "{app}\Preparaty.exe"; Tasks
 
 [Run]
 Filename: "{app}\Preparaty.exe"; Description: "{cm:LaunchProgram,Препарати}"; Flags: nowait postinstall skipifsilent
+; оновлення з самої програми: інсталятор працює тихо (/SILENT /RELAUNCH=1) і після встановлення
+; сам запускає програму знову
+Filename: "{app}\Preparaty.exe"; Flags: nowait skipifnotsilent; Check: WantRelaunch
+
+[Code]
+function WantRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

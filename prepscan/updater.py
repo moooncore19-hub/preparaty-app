@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -233,23 +234,56 @@ def install_app(path: str) -> None:
 
 
 def _install_windows(setup_exe: str) -> None:
-    """Після виходу програми тихо запускає інсталятор нової версії, потім саму програму."""
+    """Запускає інсталятор нової версії (з видимим віконцем перебігу). Інсталятор сам закриває
+    програму, оновлює файли і запускає її знову (параметр /RELAUNCH=1, див. installer/preparaty.iss).
+    Запускаємо його напряму, без проміжних сценаріїв: що менше ланок, то менше місць для збою."""
     ok, why = can_self_update()
     if not ok:
         raise UpdateError(why)
+    log = os.path.join(user_dir(), "update_install.log")
+    args = [setup_exe, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL",
+            "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/RELAUNCH=1", f"/LOG={log}"]
+    # інсталятор (і програма, яку він потім запустить) не мають успадкувати службові змінні
+    # й теку пошуку DLL цієї збірки — інакше вони тримали б файли, які треба замінити
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    k32 = None
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32            # type: ignore[attr-defined]
+        k32.SetDllDirectoryW(None)
+    except Exception:
+        k32 = None
+    try:
+        flags = 0x00000008 | 0x00000200         # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(args, creationflags=flags, close_fds=True, env=env,
+                         cwd=os.path.dirname(setup_exe) or None)
+    except OSError as e:
+        if k32 is not None and getattr(sys, "_MEIPASS", None):
+            try:
+                k32.SetDllDirectoryW(sys._MEIPASS)   # type: ignore[attr-defined]
+            except Exception:
+                pass
+        raise UpdateError(f"Не вдалося запустити інсталятор: {e}. Встановіть нову версію вручну зі сторінки "
+                          "релізів на GitHub.")
 
-    def q(p: str) -> str:
-        return "'" + p.replace("'", "''") + "'"
 
-    ps = (f"Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue; "
-          f"$p = Start-Process -FilePath {q(setup_exe)} "
-          f"-ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru; "
-          f"Remove-Item -LiteralPath {q(setup_exe)} -ErrorAction SilentlyContinue; "
-          f"Start-Process -FilePath {q(sys.executable)}")
-    flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
-    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                      "-WindowStyle", "Hidden", "-Command", ps],
-                     creationflags=flags, close_fds=True)
+def cleanup_temp(max_age_h: float = 3.0) -> None:
+    """Прибирає завантажені раніше інсталятори оновлень із тимчасової теки (кожен — понад 100 МБ)."""
+    try:
+        root = tempfile.gettempdir()
+        now = time.time()
+        for name in os.listdir(root):
+            if not name.startswith(("prep_update_", "prep_swap_")):
+                continue
+            p = os.path.join(root, name)
+            try:
+                if os.path.isdir(p) and now - os.path.getmtime(p) > max_age_h * 3600:
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def _install_mac(dmg: str) -> None:

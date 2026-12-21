@@ -241,28 +241,60 @@ def cost_usd(model: str, usage: Dict) -> float:
 
 
 # ============================================================================ питання
-Q_SYSTEM_TMPL = """Ти — викладач патофізіології стоматологічного факультету. Студент показує тобі свій екран:
-або текст, розпізнаний з екрана (у ньому бувають помилки розпізнавання — «!», «/» чи «1» замість «і», латиниця замість схожих кириличних літер), або сам знімок екрана.
+# ---------------------------------------------------------------- вкладка «Питання»
+# ШІ тут робить лише дві речі: 1) читає питання зі знімка екрана (коли вбудоване розпізнавання
+# тексту не впоралося) і 2) відповідає на питання, яких немає в базі. З базою питання зіставляє
+# тільки сама програма — за текстом, тож ШІ не може «підставити» чуже питання за номером.
 
-Завдання: знайти на екрані навчальні питання (з патофізіології чи суміжних тем) — питання викладача, білета, тесту, повідомлення в чаті — і відповісти на них.
-Правила:
-- Інтерфейс програм (Zoom, браузер), імена людей, час, кнопки — ігноруй.
-- Якщо питання за змістом збігається з питанням з каталогу нижче — вкажи його id у "db" (напр. "1-13.2"; для питання цілком — "1-13"), а "answer" залиш порожнім.
-- Зіставляй ТІЛЬКИ за змістом формулювання, НІКОЛИ за номером: номери на екрані («50.», «13.2») не пов'язані з id каталогу, а в каталозі дві частини з однаковими номерами 1–50. Питання про інше (інша хвороба, процес, показник) — це НЕ питання з каталогу, навіть якщо номер той самий. Сумніваєшся — "db": null і відповідай сам.
-- Інакше дай КОРОТКУ відповідь — лише головне, як у шпаргалці: 1–4 пункти, кожен з нового рядка, починаючи з «- », разом до 40 слів; ключові терміни виділяй **так**. Без вступів і пояснень. Українською.
-- Тест з варіантами відповідей: у "choice" — правильний варіант (літера і текст), у "answer" — 1–2 речення, чому саме він.
-- Питання, вже знайдені в базі (перелік дасть студент), не повторюй.
-- Не більше 6 питань за раз; якщо їх більше — візьми ті, що схожі на екзаменаційні.
-- Якщо питань немає — {"items":[]}.
+Q_STYLE = """Формат відповіді на відкрите питання — як у стислому конспекті для усної відповіді:
+- 2–4 короткі смислові частини, разом 40–60 слів; кожна частина з нового рядка;
+- лише суть: визначення, класифікація з поясненням у кілька слів, ключові механізми, приклади;
+- ключовий термін на початку частини виділяй **так**; без вступів, без «отже», без повторення питання;
+- українською, точна медична термінологія."""
 
-Відповідай ТІЛЬКИ валідним JSON без markdown:
-{"items":[{"question":"формулювання питання (з виправленими помилками розпізнавання)","db":null,"choice":null,"answer":"- …\\n- …"}]}
+READ_SYSTEM = """Ти читаєш знімок екрана студента-медика. На екрані можуть бути екзаменаційні питання
+(білет, список питань у документі, слайд, чат) або тест із варіантами відповіді.
 
-Каталог питань бази (id формулювання; порожній — відповідай на все сам):
-{catalog}"""
+Завдання: виписати з екрана ВСІ питання і підпитання ДОСЛІВНО, нічого не додаючи і не виправляючи.
+- Кожен заголовок питання і кожен підпункт — окремий елемент, у порядку зверху вниз, разом із номером,
+  як він стоїть на екрані (наприклад «48. Ураження черепних нервів…», «48.1. Невралгія трійчастого нерва (4 б.)»).
+- Не включай меню, кнопки, назви файлів, службовий текст програм, а також назви розділів і тем
+  без номера питання (наприклад «Частина 2», «Тема: …»).
+- Якщо рядок питання перенесено на кілька рядків екрана — це один елемент.
+- НЕ відповідай на відкриті питання — лише випиши їх.
+- Якщо це тест із варіантами: "text" — умова й питання, "options" — варіанти як на екрані,
+  "choice" — правильний варіант дослівно, "why" — пояснення одним реченням.
+- Якщо питань на екрані немає — {"items":[]}.
 
+Відповідь — лише JSON без пояснень:
+{"items":[{"text":"…","options":[],"choice":null,"why":""}]}"""
 
-_QID = re.compile(r"(\d)\s*[-–—·:/]\s*(\d{1,3}(?:\.\d{1,2})?)")
+ANSWER_SYSTEM = """Ти — викладач патофізіології стоматологічного факультету. Дай відповіді на екзаменаційні
+питання студента.
+
+""" + Q_STYLE + """
+
+Якщо питання — тест із варіантами: "choice" — правильний варіант дослівно, "answer" — пояснення одним реченням.
+
+Якщо перед питаннями подано «Контекст» (усе, що було на екрані) — використовуй його лише щоб зрозуміти,
+про що питання (наприклад, до якої теми належить підпункт «Визначення»). Відповідай тільки на
+пронумеровані питання зі списку «Питання».
+
+Відповідь — лише JSON без пояснень, по одному елементу на кожне питання, "n" — номер питання зі списку:
+{"items":[{"n":1,"question":"формулювання питання","choice":null,"answer":"…"}]}"""
+
+TEXT_SYSTEM = """Ти — викладач патофізіології стоматологічного факультету. Студент надсилає текст зі свого
+екрана (розпізнаний автоматично, можливі дрібні помилки в літерах). У тексті є екзаменаційні питання
+або тести — знайди їх і дай відповіді. Рядки, які не є питаннями (меню, чат, службовий текст), ігноруй.
+Питання, перелічені як «уже є відповідь», пропусти.
+
+""" + Q_STYLE + """
+
+Якщо питання — тест із варіантами: "choice" — правильний варіант дослівно, "answer" — пояснення одним реченням.
+Не більше 6 питань. Якщо питань немає — {"items":[]}.
+
+Відповідь — лише JSON без пояснень:
+{"items":[{"question":"формулювання питання (віднови помилки розпізнавання)","choice":null,"answer":"…"}]}"""
 
 
 def _json_objects(text: str) -> List[Dict]:
@@ -297,71 +329,113 @@ def _json_objects(text: str) -> List[Dict]:
     return out
 
 
-def _parse_q(text: str) -> List[Dict]:
+def _items(text: str) -> List[Dict]:
+    """Список об'єктів з поля "items" відповіді ШІ (терпимо до обірваного JSON і зайвого тексту)."""
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     a, b = text.find("{"), text.rfind("}")
     if a < 0:
         raise ValueError("no json")
-    raw: Optional[List] = None
     try:
         data = json.loads(text[a:b + 1])
         if isinstance(data, dict) and isinstance(data.get("items"), list):
-            raw = data["items"]
+            return [x for x in data["items"] if isinstance(x, dict)]
     except Exception:
         pass
-    if raw is None:
-        # відповідь обірвалася (ліміт довжини) або має зайвий текст — беремо цілі елементи списку
-        k = text.find("[", a)
-        raw = _json_objects(text[k + 1:]) if k >= 0 else []
-        if not raw and '"items"' not in text:
-            raise ValueError("bad json")
-    out = []
-    for it in raw:
-        if not isinstance(it, dict) or not str(it.get("question", "")).strip():
-            continue
-        db = it.get("db")
-        ch = it.get("choice")
-        m = _QID.search(str(db)) if db not in (None, "", "null") else None
-        out.append({"question": str(it.get("question", "")).strip(),
-                    "db": f"{m.group(1)}-{m.group(2)}" if m else None,
-                    "choice": str(ch).strip() if ch not in (None, "", "null") else None,
-                    "answer": str(it.get("answer", "") or "").strip()})
-    return out
+    k = text.find("[", a)
+    raw = _json_objects(text[k + 1:]) if k >= 0 else []
+    if not raw and '"items"' not in text:
+        raise ValueError("bad json")
+    return raw
 
 
-def answer_questions(api_key: str, model: str, catalog: str, *, text: Optional[str] = None,
-                     img_bgr: Optional[np.ndarray] = None, known: Optional[List[str]] = None,
-                     timeout: float = 60.0) -> Dict:
-    """Відповіді ШІ на питання з екрана. text — розпізнаний текст (дешевше), або img_bgr — знімок.
-    Повертає {"items": [...], "time": сек, "cost": $}."""
+def _s(v) -> str:
+    return "" if v in (None, "null") else str(v).strip()
+
+
+def _ask(api_key: str, model: str, system: str, content: List[Dict], max_tokens: int, timeout: float):
     if not api_key:
         raise RuntimeError("Не вказано API-ключ Anthropic (Налаштування → ШІ).")
     t0 = time.perf_counter()
-    content: List[Dict] = []
-    if text:
-        content.append({"type": "text", "text": "Текст з мого екрана (рядки в порядку читання):\n<<<\n" + text[:12000] + "\n>>>"})
-    if img_bgr is not None:
-        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                                    "data": _encode(img_bgr, 1800)}})
-    tail = "Знайди питання й відповідай. Лише JSON."
-    if known:
-        tail = "Уже знайдено в базі (не повторюй): " + ", ".join(known) + ". " + tail
-    content.append({"type": "text", "text": tail})
-    body = {
-        "model": model,
-        "max_tokens": 2000,
-        "system": [{"type": "text", "text": Q_SYSTEM_TMPL.replace("{catalog}", catalog),
-                    "cache_control": {"type": "ephemeral"}}],
-        "messages": [{"role": "user", "content": content}],
-    }
+    body = {"model": model, "max_tokens": max_tokens,
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": content}]}
     try:
         resp = _post(body, api_key, timeout)
     except _BadRequest as e:
         raise RuntimeError(f"Помилка ШІ (400): {e}")
     out = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
     try:
-        items = _parse_q(out)
+        items = _items(out)
     except Exception:
         raise RuntimeError("ШІ повернув відповідь у неочікуваному форматі.")
-    return {"items": items, "time": time.perf_counter() - t0,
-            "cost": cost_usd(model, resp.get("usage") or {}), "mode": "text" if text else "image"}
+    return items, time.perf_counter() - t0, cost_usd(model, resp.get("usage") or {})
+
+
+def read_screen(api_key: str, model: str, img_bgr: np.ndarray, timeout: float = 60.0) -> Dict:
+    """ШІ виписує питання зі знімка екрана. Повертає {"items":[{"text","options","choice","why"}], "time", "cost"}."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                            "data": _encode(img_bgr, 1800)}},
+               {"type": "text", "text": "Випиши питання з екрана. Лише JSON."}]
+    raw, dt, cost = _ask(api_key, model, READ_SYSTEM, content, 1500, timeout)
+    items = []
+    for it in raw:
+        text = _s(it.get("text") or it.get("question"))
+        if not text:
+            continue
+        opts = it.get("options") if isinstance(it.get("options"), list) else []
+        items.append({"text": text, "options": [_s(o) for o in opts if _s(o)],
+                      "choice": _s(it.get("choice")) or None, "why": _s(it.get("why") or it.get("answer"))})
+    return {"items": items[:24], "time": dt, "cost": cost}
+
+
+def _answers(raw: List[Dict]) -> List[Dict]:
+    out = []
+    for it in raw:
+        q = _s(it.get("question") or it.get("text"))
+        ans, ch = _s(it.get("answer")), _s(it.get("choice")) or None
+        if q and (ans or ch):
+            out.append({"question": q, "choice": ch, "answer": ans})
+    return out
+
+
+def answer_questions(api_key: str, model: str, questions: List[str], context: Optional[List[str]] = None,
+                     timeout: float = 60.0) -> Dict:
+    """Відповіді ШІ на перелік питань (яких немає в базі). context — усі рядки, прочитані з екрана.
+    Повертає {"items":[…]} тієї ж довжини й у тому ж порядку, що questions:
+    {"question","choice","answer"} або None, якщо на питання ШІ не відповів."""
+    questions = questions[:8]
+    msg = ""
+    if context:
+        msg += "Контекст (усе з екрана):\n" + "\n".join("· " + c for c in context[:30]) + "\n\n"
+    msg += "Питання:\n" + "\n".join(f"{i + 1}) {q}" for i, q in enumerate(questions)) + "\n\nЛише JSON."
+    raw, dt, cost = _ask(api_key, model, ANSWER_SYSTEM, [{"type": "text", "text": msg}], 2200, timeout)
+    out: List[Optional[Dict]] = [None] * len(questions)
+    free = []
+    for it in raw:
+        ans, ch = _s(it.get("answer")), _s(it.get("choice")) or None
+        if not (ans or ch):
+            continue
+        rec = {"question": _s(it.get("question") or it.get("text")), "choice": ch, "answer": ans}
+        try:
+            n = int(it.get("n")) - 1
+        except (TypeError, ValueError):
+            n = -1
+        if 0 <= n < len(out) and out[n] is None:
+            out[n] = rec
+        else:
+            free.append(rec)
+    for rec in free:                       # без номера — по порядку у вільні місця
+        if None in out:
+            out[out.index(None)] = rec
+    return {"items": out, "time": dt, "cost": cost}
+
+
+def answer_from_text(api_key: str, model: str, text: str, known: Optional[List[str]] = None,
+                     timeout: float = 60.0) -> Dict:
+    """Відповіді ШІ на питання з розпізнаного тексту екрана (коли розпізнавання тексту працює добре)."""
+    msg = "Текст з мого екрана (рядки в порядку читання):\n<<<\n" + text[:12000] + "\n>>>\n"
+    if known:
+        msg += "Уже є відповідь (пропусти): " + "; ".join(known[:12]) + "\n"
+    raw, dt, cost = _ask(api_key, model, TEXT_SYSTEM, [{"type": "text", "text": msg + "Лише JSON."}],
+                         2200, timeout)
+    return {"items": _answers(raw)[:6], "time": dt, "cost": cost}

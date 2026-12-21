@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 import threading
 from collections import deque
 import time
@@ -15,7 +16,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
 from . import ai, ocr
-from .questions import QuestionBank, load_bank, mcq_lines, numbered_lines, question_lines, text_key
+from .questions import QuestionBank, load_bank, mcq_lines, numbered_lines, question_lines, text_key, lead_number
 from .aiguard import AIGuard, NOVEL_FRAC, UNCHANGED_FRAC, diff_frac, is_blank, signature
 
 SMALL_CHANGE_RESCAN = 5.0
@@ -23,13 +24,20 @@ from .capture import Capturer
 from .db import Database
 from .idle import seconds_since_input
 from .matcher import QUERY_MAX_SIDE, Matcher
-from .paths import bundled_data_dir, index_cache_path
+from .paths import bundled_data_dir, index_cache_path, user_dir
+from .version import __version__
 
 AI_SKIP_TEXT = {"idle": "ШІ на паузі: немає активності", "seen": ""}
 
 
-def _norm_q(t: str) -> str:
-    return re.sub(r"[\W\d_]+", "", (t or "").lower())
+def _os_name() -> str:
+    try:
+        import platform
+        if sys.platform == "darwin":
+            return f"macOS {platform.mac_ver()[0]} {platform.machine()}"
+        return platform.platform()
+    except Exception:
+        return sys.platform
 
 
 def _has_content(img: np.ndarray) -> bool:
@@ -62,13 +70,13 @@ class Engine(QObject):
         self._frame = 0
         self._catalog = ""
         self.bank: Optional[QuestionBank] = None
-        self._q_catalog = ""
         self._q_last_sig: Optional[np.ndarray] = None
         self._q_last_t = 0.0
         self._q_cache: Dict[str, Dict] = {}          # ключ → відповідь ШІ
         self._q_inflight: Dict[str, int] = {}        # ключ → кадр, якому показати відповідь
         self._q_img_keys: deque = deque(maxlen=40)   # (відбиток екрана, ключ) — коли текст не читається
         self._q_lock = threading.Lock()
+        self._q_ocr_proven = False                   # розпізнавання вже знаходило питання з бази
         self._q_err_until = 0.0                      # авто: пауза після помилки ШІ
         self._q_img_last_t = 0.0                     # авто: останній знімок, відправлений у ШІ
         self._q_img_sent: deque = deque(maxlen=40)   # відбитки екранів, уже відправлених у ШІ знімком
@@ -106,7 +114,6 @@ class Engine(QObject):
             if self.bank is None:
                 self.q_ready.emit(0, 0, "Файл питань не знайдено")
                 return
-            self._q_catalog = self.bank.catalog()
             self.q_ready.emit(len(self.bank.questions), self.bank.n_subs, ocr.status_text())
             # прогрів розпізнавання в окремому потоці: перше сканування не «висить», а база
             # препаратів тим часом завантажується як звичайно
@@ -182,7 +189,6 @@ class Engine(QObject):
             self._frame += 1
             frame = self._frame
             texts: List[str] = []
-            raw_lines: List[str] = []      # текст без кирилиці: для пошуку не годиться, але видно зміну екрана
             ocr_ok = ocr.usable()
             ocr_err = ""
             if ocr_ok:
@@ -197,26 +203,33 @@ class Engine(QObject):
                    "same_screen": frac < UNCHANGED_FRAC,
                    "ocr": ocr_ok, "ocr_error": ocr_err, "n_lines": len(texts), "ai_pending": False}
             ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
+            # «чистий» збіг — формулювання прочитано майже дослівно (а не вгадано за номером і схожими
+            # літерами в спотвореному тексті): лише такий доводить, що розпізнаному тексту можна вірити
+            strong = bool(ocr.status().get("cyrillic")) and any(m["score"] >= 0.9 for m in found)
+            if strong:
+                self._q_ocr_proven = True          # вбудоване розпізнавання на цьому комп'ютері читає добре
             covered = set()
             for m in found:
-                if not m.get("loose"):
-                    covered |= set(range(m["line"], m["line"] + m["span"]))
+                covered |= set(range(m["line"], m["line"] + m["span"]))
             qlines = [i for i in question_lines(texts) if i not in covered]
             mcq = bool(mcq_lines(texts))
-            want = False
-            by_image = False
-            if not ocr_ok:
-                # текст не читається — питання може прочитати тільки ШІ зі знімка
-                by_image = True
-                want = _has_content(img) and (not auto or bool(job.get("ai_in_auto")))
+            nlines = [i for i in numbered_lines(texts) if i not in covered]
+            # Чи потрібен ШІ і як йому показати екран:
+            #   «text»  — розпізнаний текст (дешево): коли на цьому ж екрані є чисто прочитані питання з бази
+            #             (в авто-режимі — коли розпізнавання вже довело, що читає правильно);
+            #   «image» — знімок: коли тексту немає або йому немає довіри — тоді ШІ дослівно виписує
+            #             питання, а з базою їх зіставляє програма.
+            want, mode = False, "text"
+            trusted = ocr_ok and bool(texts) and (strong or (auto and self._q_ocr_proven and ocr.cyr_share(texts) >= 0.5))
+            if not trusted:
+                mode = "image"
+                if auto:
+                    want = bool(job.get("ai_in_auto")) and _has_content(img)
+                else:
+                    want = _has_content(img)
             elif auto:
                 want = bool(job.get("ai_in_auto")) and bool(qlines or mcq)
-            elif not texts:
-                # розпізнавання не знайшло жодного рядка на непорожньому екрані — хай подивиться ШІ
-                by_image = True
-                want = _has_content(img)
             else:
-                nlines = [i for i in numbered_lines(texts) if i not in covered]
                 want = bool(qlines or mcq or nlines or not matches)
             if want and not ai_ok:
                 res["ai_hint"] = True
@@ -230,26 +243,28 @@ class Engine(QObject):
                     want = False                              # щойно була помилка ШІ — не спамимо запитами
             cached = None
             send = False
+            key = ""
+            payload: Dict = {}
             if want:
-                known = [m["qid"] for m in matches]
-                if not by_image:
+                if mode == "text":
                     key = "t:" + text_key(texts)
-                    payload = {"text": "\n".join(texts)}
+                    payload = {"text": "\n".join(texts),
+                               "known": [self.bank.by_id[m["qid"]].text for m in found]}
                 else:
-                    if not ocr_ok and not ocr_err and ocr.status().get("backend"):
-                        try:
-                            raw_lines = [t for t, _ in ocr.recognize(img)]
+                    raw = texts
+                    if not raw and not ocr_err and ocr.status().get("backend"):
+                        try:      # розпізнавання без кирилиці: текст непридатний для пошуку, але за ним
+                            raw = [t for t, _ in ocr.recognize(img)]      # видно, чи змінився екран
                         except Exception:
-                            raw_lines = []
-                    key = self._q_img_key(img, sig, raw_lines, frame, auto)
+                            raw = []
+                    key = self._q_img_key(img, sig, raw, frame, auto)
                     payload = {"img": img.copy()}
-                send = False
                 with self._q_lock:
                     if key in self._q_cache:
                         cached = dict(self._q_cache[key], frame=frame, cached=True, time=0.0)
                     elif key in self._q_inflight:
                         self._q_inflight[key] = frame         # запит уже в дорозі — покажемо цьому кадру
-                    elif by_image and auto and (
+                    elif mode == "image" and auto and (
                             time.monotonic() - self._q_img_last_t < 20.0
                             or any(diff_frac(sig, s0) < NOVEL_FRAC for s0 in self._q_img_sent)):
                         # авто: знімок у ШІ — лише для справді нового екрана і не частіше ніж раз на 20 с
@@ -257,10 +272,12 @@ class Engine(QObject):
                     else:
                         self._q_inflight[key] = frame
                         send = True
-                        if by_image:
+                        if mode == "image":
                             self._q_img_last_t = time.monotonic()
                             self._q_img_sent.append(sig)
                 res["ai_pending"] = want
+                res["ai_mode"] = mode
+            self._diag_scan(res, texts, found, mode if want else "-", ocr_err)
             # спершу результат сканування, потім (у фоні) запит до ШІ — щоб відповідь ШІ ніколи
             # не прийшла у вікно раніше за результат, якого вона стосується
             self.q_result.emit(res)
@@ -269,7 +286,7 @@ class Engine(QObject):
             if want and send:
                 self.guard.session_calls += 1
                 threading.Thread(target=self._run_q_ai, daemon=True,
-                                 args=(frame, key, payload, known, job["api_key"], job["model"])).start()
+                                 args=(frame, key, mode, payload, job["api_key"], job["model"])).start()
         except Exception as e:
             traceback.print_exc()
             self.q_result.emit({"skipped": True, "reason": "error", "error": str(e)})
@@ -301,48 +318,122 @@ class Engine(QObject):
         self._q_img_keys.append((sig, fine, key))
         return key
 
-    def _run_q_ai(self, frame: int, key: str, payload: Dict, known: List[str], api_key: str, model: str) -> None:
+    def _run_q_ai(self, frame: int, key: str, mode: str, payload: Dict, api_key: str, model: str) -> None:
+        """Фоновий запит до ШІ. Результат — список записів у порядку, як на екрані:
+        {"kind":"db","qid":…} (питання з бази, знайдене програмою в тексті, який прочитав ШІ) або
+        {"kind":"ai","question":…,"choice":…,"answer":…} (питання не з бази — відповідь ШІ)."""
         try:
-            r = ai.answer_questions(api_key, model, self._q_catalog, text=payload.get("text"),
-                                    img_bgr=payload.get("img"), known=known)
-            self.guard.add_cost(r.get("cost", 0.0))
-            # ШІ сказав «це питання з бази» — перевіряємо самі за словами. Не схоже (наприклад,
-            # зіставив за номером) — питання не з бази: просимо відповісти на нього прямо
-            wrong = [it for it in r["items"] if it.get("db") and self.bank is not None
-                     and not self.bank.verify(it["db"], it.get("question", ""))]
-            if wrong:
-                for it in wrong:
-                    it["db"] = None
-                try:
-                    r2 = ai.answer_questions(
-                        api_key, model, "",
-                        text="Дай відповіді на ці питання:\n" + "\n".join(it["question"] for it in wrong))
+            entries: List[Dict] = []
+            dt, read_items = 0.0, []
+            if mode == "text":
+                r = ai.answer_from_text(api_key, model, payload["text"], payload.get("known"))
+                self.guard.add_cost(r.get("cost", 0.0))
+                dt += r.get("time", 0.0)
+                entries = [dict(it, kind="ai") for it in r["items"]]
+            else:
+                r = ai.read_screen(api_key, model, payload["img"])
+                self.guard.add_cost(r.get("cost", 0.0))
+                dt += r.get("time", 0.0)
+                read_items = r["items"]
+                lines = [it["text"] for it in read_items]
+                found = self.bank.match(lines, with_hidden=True) if (lines and self.bank) else []
+                at: Dict[int, Dict] = {}
+                skip = set()
+                for m in found:
+                    span = range(m["line"], m["line"] + m["span"])
+                    if not m.get("hidden"):
+                        at[m["line"]] = m
+                    skip |= set(span)
+                slots: List[Dict] = []
+                ask: List[int] = []
+                nums = [lead_number(x) for x in lines]
+                title = ""                                        # заголовок питання не з бази (для підпунктів)
+                for i, it in enumerate(read_items):
+                    if i in at:
+                        slots.append({"kind": "db", "qid": at[i]["qid"]})
+                    elif i in skip:
+                        continue                                  # заголовок питання або продовження рядка
+                    elif it.get("choice"):
+                        slots.append({"kind": "ai", "question": it["text"], "choice": it["choice"],
+                                      "answer": it.get("why", "")})
+                    else:
+                        n, nx = nums[i], (nums[i + 1] if i + 1 < len(nums) else None)
+                        if (n and "." not in n and i == len(read_items) - 1
+                                and sum(1 for x in nums[:i] if x and "." in x) >= 2):
+                            continue                              # заголовок наступного питання на краю екрана
+                        if n and "." not in n and nx and nx.startswith(n + "."):
+                            title = it["text"]                    # «51. …», а далі «51.1 …» — це заголовок,
+                            continue                              # відповідати треба на підпункти
+                        mine = title if (title and n and "." in n
+                                         and n.split(".")[0] == lead_number(title)) else ""
+                        ask.append(len(slots))
+                        slots.append({"kind": "ai", "question": it["text"], "choice": None, "answer": "",
+                                      "title": mine})
+                if ask:
+                    r2 = ai.answer_questions(api_key, model, [slots[k]["question"] for k in ask[:8]],
+                                             context=lines if len(lines) > 1 else None)
                     self.guard.add_cost(r2.get("cost", 0.0))
                     self.guard.session_calls += 1
-                    ans = {_norm_q(a["question"]): a for a in r2["items"]}
-                    for k, it in enumerate(wrong):
-                        a = ans.get(_norm_q(it["question"])) or (r2["items"][k] if k < len(r2["items"]) else None)
-                        if a:
-                            it["answer"] = a.get("answer", "")
-                            it["choice"] = it.get("choice") or a.get("choice")
-                    r["time"] = r.get("time", 0.0) + r2.get("time", 0.0)
-                except Exception:
-                    traceback.print_exc()
-                r["items"] = [it for it in r["items"] if it.get("db") or it.get("answer") or it.get("choice")]
+                    dt += r2.get("time", 0.0)
+                    for k, rec in zip(ask, r2["items"]):
+                        if rec:
+                            slots[k]["answer"] = rec.get("answer", "")
+                            slots[k]["choice"] = rec.get("choice")
+                entries = [e for e in slots if e["kind"] == "db" or e.get("answer") or e.get("choice")]
+            out = {"entries": entries, "mode": mode, "time": dt}
             with self._q_lock:
-                self._q_cache[key] = {"items": r["items"], "mode": r.get("mode")}
+                self._q_cache[key] = dict(out)
                 if len(self._q_cache) > 200:
                     self._q_cache.pop(next(iter(self._q_cache)))
                 frame = self._q_inflight.pop(key, frame)
-            r["frame"] = frame
-            self.q_ai_result.emit(r)
+            self._diag_ai(mode, read_items, entries, dt)
+            self.q_ai_result.emit(dict(out, frame=frame))
         except Exception as e:
             with self._q_lock:
                 frame = self._q_inflight.pop(key, frame)
             self._q_err_until = time.monotonic() + 60.0
+            self._diag_ai(mode, [], [], 0.0, error=str(e))
             self.q_ai_error.emit(frame, str(e))
         finally:
             self.usage.emit(self.guard.session_calls, self.guard.session_cost)
+
+    # ------------------------------------------------------------ діагностика
+    # Останнє сканування вкладки «Питання» записується у файл на цьому комп'ютері (нікуди не
+    # надсилається): що прочитало розпізнавання, що знайдено в базі, що відповів ШІ.
+    def _diag_path(self) -> str:
+        return os.path.join(user_dir(), "last_scan.txt")
+
+    def _diag_scan(self, res: Dict, texts: List[str], found: List[Dict], mode: str, ocr_err: str) -> None:
+        try:
+            st = ocr.status()
+            out = [f"Препарати {__version__} · {time.strftime('%Y-%m-%d %H:%M:%S')} · {_os_name()}",
+                   f"Розпізнавання: {st.get('backend')} · кирилиця: {st.get('cyrillic')} · "
+                   f"використано мови: {st.get('used') or '-'} · перевірка на зразку: {st.get('probe') or '-'}",
+                   f"Мови системи: {', '.join(st.get('langs') or []) or '-'}",
+                   f"Помилка розпізнавання: {ocr_err or st.get('error') or '-'}",
+                   f"Рядків: {len(texts)} · час: {res.get('time', 0):.2f} с · авто: {res.get('auto')} · "
+                   f"текст уже підтверджувався: {self._q_ocr_proven} · ШІ: {mode if res.get('ai_pending') else 'не потрібен / вимкнено'}",
+                   "", "Знайдено в базі:"]
+            out += [f"  {m['qid']}  (рядок {m['line']}, збіг {m['score']}"
+                    f"{', заголовок' if m.get('hidden') else ''})" for m in found] or ["  нічого"]
+            out += ["", "Прочитаний текст:"] + [f"  {i:3d}| {t}" for i, t in enumerate(texts[:200])]
+            with open(self._diag_path(), "w", encoding="utf-8") as f:
+                f.write("\n".join(out) + "\n")
+        except Exception:
+            pass
+
+    def _diag_ai(self, mode: str, read_items: List[Dict], entries: List[Dict], dt: float, error: str = "") -> None:
+        try:
+            out = ["", f"ШІ ({mode}) · {dt:.1f} с" + (f" · ПОМИЛКА: {error}" if error else "")]
+            if read_items:
+                out += ["ШІ прочитав з екрана:"] + [f"  {i:3d}| {it['text']}" for i, it in enumerate(read_items)]
+            out += ["Підсумок:"] + [
+                (f"  з бази {e['qid']}" if e["kind"] == "db" else f"  відповідь ШІ: {e.get('question', '')[:90]}")
+                for e in entries] if entries else ["Підсумок: питань немає"]
+            with open(self._diag_path(), "a", encoding="utf-8") as f:
+                f.write("\n".join(out) + "\n")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ сканування
     @Slot(dict)

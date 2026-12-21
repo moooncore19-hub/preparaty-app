@@ -9,19 +9,21 @@ Windows — Windows.Media.Ocr: українського пакета немає,
 from __future__ import annotations
 
 import os
+import unicodedata
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 Line = Tuple[str, Tuple[int, int, int, int]]
 _lock = threading.Lock()
-_state = {"checked": False, "backend": None, "langs": [], "cyrillic": False, "error": ""}
+_state = {"checked": False, "backend": None, "langs": [], "cyrillic": False, "error": "",
+          "used": "", "probe": ""}
 
 
 # ------------------------------------------------------------------ спільне
@@ -118,6 +120,26 @@ def _mac_langs() -> List[str]:
     return [str(x) for x in langs]
 
 
+def _lang_base(tag: str) -> str:
+    return str(tag).lower().replace("_", "-").split("-")[0]
+
+
+def _mac_lang_sets() -> List[Optional[List[str]]]:
+    """Варіанти списку мов для Vision, від найкращого. Назви мов беремо зі списку системи за
+    початком («uk…», «ru…»), а не за точним збігом: у різних версіях macOS вони записані по-різному.
+    Якщо система української/російської у списку не показала — все одно пробуємо їх попросити;
+    останній варіант (None) — автоматичне визначення мови."""
+    avail = list(_state["langs"])
+    listed = [next((a for a in avail if _lang_base(a) == b), None) for b in ("uk", "ru", "en")]
+    first = [x or d for x, d in zip(listed, ("uk-UA", "ru-RU", "en-US"))]
+    sets: List[Optional[List[str]]] = [first]
+    only = [x for x in listed if x]
+    if only and only != first:
+        sets.append(only)
+    sets.append(None)
+    return sets
+
+
 def _mac_ocr(img: np.ndarray) -> List[Line]:
     import objc  # type: ignore
     import Vision  # type: ignore
@@ -132,21 +154,39 @@ def _mac_ocr(img: np.ndarray) -> List[Line]:
             raise RuntimeError("не вдалося підготувати знімок")
         raw = buf.tobytes()
         data = NSData.dataWithBytes_length_(raw, len(raw))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
-        req = Vision.VNRecognizeTextRequest.alloc().init()
-        req.setRecognitionLevel_(0)                      # VNRequestTextRecognitionLevelAccurate
-        req.setUsesLanguageCorrection_(True)
-        langs = [l for l in ("uk-UA", "ru-RU", "en-US") if l in _state["langs"]] or ["en-US"]
-        req.setRecognitionLanguages_(langs)
-        try:
-            req.setMinimumTextHeight_(0.004)             # дрібний текст (чат, субтитри) теж читаємо
-        except Exception:
-            pass
-        res = handler.performRequests_error_([req], None)
-        done = res[0] if isinstance(res, tuple) else res
-        if not done:
-            err = res[1] if isinstance(res, tuple) and len(res) > 1 else None
-            raise RuntimeError(f"Vision: {err.localizedDescription() if err is not None else 'помилка розпізнавання'}")
+        sets = _mac_lang_sets()
+        start = int(_state.get("mac_set", 0))
+        last_err = "помилка розпізнавання"
+        req = None
+        for k in range(start, len(sets)):
+            langs = sets[k]
+            handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+            req = Vision.VNRecognizeTextRequest.alloc().init()
+            req.setRecognitionLevel_(0)                      # VNRequestTextRecognitionLevelAccurate
+            req.setUsesLanguageCorrection_(True)
+            try:
+                if langs is None:
+                    req.setAutomaticallyDetectsLanguage_(True)
+                else:
+                    req.setRecognitionLanguages_(langs)
+                try:
+                    req.setMinimumTextHeight_(0.004)         # дрібний текст (чат, субтитри) теж читаємо
+                except Exception:
+                    pass
+                res = handler.performRequests_error_([req], None)
+                done = res[0] if isinstance(res, tuple) else res
+                if done:
+                    _state["mac_set"] = k                    # цей набір мов система приймає
+                    _state["used"] = ", ".join(langs) if langs else "автовизначення"
+                    break
+                err = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+                last_err = str(err.localizedDescription()) if err is not None else last_err
+            except Exception as e:                            # noqa: BLE001
+                last_err = f"{type(e).__name__}: {e}"
+            req = None
+            del handler
+        if req is None:
+            raise RuntimeError(f"Vision: {last_err}")
         for obs in req.results() or []:
             cands = obs.topCandidates_(1)
             if not cands:
@@ -155,7 +195,7 @@ def _mac_ocr(img: np.ndarray) -> List[Line]:
             bb = obs.boundingBox()                       # нормалізовано, початок — знизу зліва
             x, y = bb.origin.x * w, (1.0 - bb.origin.y - bb.size.height) * h
             words.append((text, (int(x), int(y), int(bb.size.width * w), int(bb.size.height * h))))
-        del handler, req, data
+        del req, data
     return _group_lines(words)
 
 
@@ -314,7 +354,10 @@ def status() -> dict:
             if sys.platform == "darwin":
                 _state["langs"] = _mac_langs()
                 _state["backend"] = "vision"
-                _state["cyrillic"] = any(l in _state["langs"] for l in ("uk-UA", "ru-RU"))
+                # якщо список мов отримати не вдалося — кирилицю все одно пробуємо (див. _mac_lang_sets),
+                # а чи читається вона насправді, покаже перевірка на зразку (warm_up → "probe")
+                _state["cyrillic"] = (not _state["langs"]
+                                      or any(_lang_base(l) in ("uk", "ru") for l in _state["langs"]))
             elif sys.platform == "win32":
                 if _win_create() is not None:
                     _state["backend"] = "windows"
@@ -332,7 +375,9 @@ def status_text() -> str:
     st = status()
     b = st["backend"]
     if b == "vision":
-        lang = "українська" if "uk-UA" in st["langs"] else ("російська" if st["cyrillic"] else "лише латиниця")
+        bases = {_lang_base(l) for l in st["langs"]}
+        lang = "українська" if ("uk" in bases and st["cyrillic"]) else (
+            "кирилиця" if st["cyrillic"] else "лише латиниця")
         return f"Вбудоване розпізнавання macOS · {lang}"
     if b == "windows":
         if st["cyrillic"]:
@@ -357,12 +402,27 @@ def recognize(img: np.ndarray) -> List[Line]:
     b = st["backend"]
     with _run_lock:
         if b == "vision":
-            return _mac_ocr(img)
-        if b == "windows":
-            return _win_ocr(img)
-        if b == "tesseract":
-            return _tess_ocr(img)
-    raise RuntimeError("Розпізнавання тексту недоступне")
+            out = _mac_ocr(img)
+        elif b == "windows":
+            out = _win_ocr(img)
+        elif b == "tesseract":
+            out = _tess_ocr(img)
+        else:
+            raise RuntimeError("Розпізнавання тексту недоступне")
+    # «й», «ї» одним знаком, а не «літера + окремий знак» — інакше слова не збігаються з базою
+    return [(unicodedata.normalize("NFC", t), box) for t, box in out]
+
+
+def cyr_share(lines: List[str]) -> float:
+    """Частка кирилиці серед літер: «кракозябри» латиницею замість українського тексту дають малу частку."""
+    cyr = lat = 0
+    for t in lines:
+        for ch in t:
+            if "\u0400" <= ch <= "\u04ff":
+                cyr += 1
+            elif ch.isalpha():
+                lat += 1
+    return cyr / (cyr + lat) if cyr + lat else 0.0
 
 
 def warm_up(sample_path: str = "") -> float:
@@ -379,7 +439,16 @@ def warm_up(sample_path: str = "") -> float:
         if img is None:
             img = np.full((160, 900, 3), 255, np.uint8)
             cv2.putText(img, "Warm up 123", (30, 100), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (20, 20, 20), 4, cv2.LINE_AA)
-        recognize(img)
-    except Exception:
-        pass
+        lines = [t for t, _ in recognize(img)]
+        # зразок — український текст: якщо він прочитався латиницею, кирилиці тут насправді немає
+        if not lines:
+            _state["probe"] = "зразок не прочитано"
+        elif cyr_share(lines) >= 0.5:
+            _state["probe"] = "зразок прочитано кирилицею"
+        else:
+            _state["probe"] = "зразок прочитано латиницею: " + " / ".join(lines)[:80]
+            if sample_path and os.path.exists(sample_path):
+                _state["cyrillic"] = False
+    except Exception as e:                                    # noqa: BLE001
+        _state["probe"] = f"помилка: {type(e).__name__}: {e}"
     return time.perf_counter() - t0

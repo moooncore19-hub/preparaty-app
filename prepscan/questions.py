@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
@@ -44,7 +45,8 @@ _I_LIKE = re.compile(r"(?<=[^\W\d_])[!|/1l](?=[^\W\d_]|\b)|\b[!|/1](?=[^\W\d_]{2
 
 def fold(text: str) -> str:
     # «!», «/», «|», «1», «l» усередині слова — так російський OCR читає українські «і»/«ї»
-    t = _I_LIKE.sub("і", text)
+    # NFC: «й», «ї» можуть прийти розкладеними (літера + окремий знак) — тоді слово розпадалося б на шматки
+    t = _I_LIKE.sub("і", unicodedata.normalize("NFC", text))
     t = t.lower().translate(_LAT).translate(_FOLD)
     return t
 
@@ -335,6 +337,17 @@ class QuestionBank:
             if r["kind"] != "sub" and id(self.by_id[r["qid"]].parent) in with_subs:
                 r["hidden"] = True
         out.sort(key=lambda r: r["line"])
+        # Документ «заголовок + підпитання», прокручений так, що внизу екрана вже видно заголовок
+        # НАСТУПНОГО питання (без його підпитань): це край екрана, а не питання, на яке треба відповідати.
+        if len(out) >= 3 and out[-1]["kind"] != "sub" and not out[-1].get("hidden"):
+            per_parent: Dict[int, int] = {}
+            for r in out[:-1]:
+                if r["kind"] == "sub":
+                    k = id(self.by_id[r["qid"]].parent)
+                    per_parent[k] = per_parent.get(k, 0) + 1
+            if per_parent and max(per_parent.values()) >= 2:
+                out[-1]["hidden"] = True
+                out[-1]["edge"] = True
         shown = [r for r in out if not r.get("hidden")][:max_results]
         if with_hidden:
             return shown + [r for r in out if r.get("hidden")]
