@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import subprocess
 import sys
 import threading
@@ -545,7 +546,8 @@ class QuestionCard(QFrame):
 
     BASE_PX = 13
 
-    def __init__(self, *, item=None, ai_item: Optional[Dict] = None, kind: str = "db") -> None:
+    def __init__(self, *, item=None, ai_item: Optional[Dict] = None, kind: str = "db", px: int = 13,
+                 only: Optional[List[str]] = None) -> None:
         super().__init__()
         self.setObjectName("Card")
         if kind == "ai":
@@ -573,7 +575,10 @@ class QuestionCard(QFrame):
             if item.sub:
                 self._add(None, "answer", md=item.sub["a"])
             else:
+                # only — показати лише ці підпитання (на екрані є не всі)
                 for sub in item.parent["subs"]:
+                    if only is not None and sub["n"] not in only:
+                        continue
                     head = f'{sub["n"]}. {sub["q"]} ({sub["pts"]} б.)'
                     self._add(None, "answer", md=sub["a"], head=head)
             if kind == "ai_db" and ai_item and ai_item.get("question"):
@@ -587,7 +592,7 @@ class QuestionCard(QFrame):
             if ai_item.get("answer"):
                 self._add(None, "answer", md=ai_item["answer"])
             self._add("Питання не з бази — відповідь ШІ, перевірте", "faint", select=False)
-        self.set_px(self.BASE_PX)
+        self.set_px(px)
 
     def _chip(self, row: QHBoxLayout, text: str, tone: str = "") -> None:
         c = chip(text, tone)
@@ -1071,18 +1076,29 @@ class MainWindow(QWidget):
         g.addWidget(label("Питання з бази відповідаються миттєво й безкоштовно. На інші питання відповідає "
                           "ШІ (ключ і модель — у розділі вище); у ШІ надсилається розпізнаний текст, "
                           "а якщо текст прочитати не вдалося — знімок.", "faint", wrap=True))
+        self.q_px_cb = QComboBox()
+        for px in range(11, 21):
+            self.q_px_cb.addItem(f"{px} px", px)
+        self.q_px_cb.setCurrentIndex(max(0, self.q_px_cb.findData(int(self.s["q_font_px"]))))
+        self.q_px_cb.setFixedWidth(90)
+        self.q_px_cb.currentIndexChanged.connect(
+            lambda _i: (self._set("q_font_px", int(self.q_px_cb.currentData())), self._q_fit_reset()))
+        row(g, "Розмір тексту відповіді", self.q_px_cb, "Звичайний розмір тексту в картках відповідей")
         self.q_fit_tg = Toggle(bool(self.s["q_fit"]))
-        self.q_fit_tg.toggled.connect(lambda v: (self._set("q_fit", v), self._q_fit_reset()))
-        row(g, "Вміщати відповідь у вікно", self.q_fit_tg,
-            "Шрифт зменшується, щоб усе було видно без прокрутки й натискань")
+        self.q_fit_tg.toggled.connect(lambda v: (self._set("q_fit", v), self._q_fit_reset(),
+                                                 self.q_min_cb.setEnabled(v)))
+        row(g, "Зменшувати, щоб вміститися", self.q_fit_tg,
+            "Довга відповідь показується трохи дрібніше, щоб уся була видна")
         self.q_min_cb = QComboBox()
-        for px in (8, 9, 10, 11, 12):
+        for px in range(9, 17):
             self.q_min_cb.addItem(f"{px} px", px)
-        self.q_min_cb.setCurrentIndex(max(0, self.q_min_cb.findData(int(self.s["q_min_font"]))))
+        self.q_min_cb.setCurrentIndex(max(0, self.q_min_cb.findData(int(self.s["q_min_px"]))))
         self.q_min_cb.setFixedWidth(90)
+        self.q_min_cb.setEnabled(bool(self.s["q_fit"]))
         self.q_min_cb.currentIndexChanged.connect(
-            lambda _i: (self._set("q_min_font", int(self.q_min_cb.currentData())), self._q_fit_reset()))
-        row(g, "Найменший шрифт", self.q_min_cb, "Не вміщається навіть так — з'явиться прокрутка")
+            lambda _i: (self._set("q_min_px", int(self.q_min_cb.currentData())), self._q_fit_reset()))
+        row(g, "Не дрібніше ніж", self.q_min_cb,
+            "Не вміщається й так — повторне натискання кнопки чи гарячої клавіші показує наступну частину")
         g.addWidget(sep())
         self.q_install = QPushButton("Встановити розпізнавання кирилиці…")
         self.q_install.clicked.connect(self._q_install)
@@ -1149,7 +1165,7 @@ class MainWindow(QWidget):
     def _q_fit_reset(self) -> None:
         for w in self._q_widgets:
             if isinstance(w, QuestionCard):
-                w.set_px(QuestionCard.BASE_PX)
+                w.set_px(int(self.s["q_font_px"]))
         self._q_fit()
 
     def _q_check(self) -> None:
@@ -1558,7 +1574,9 @@ class MainWindow(QWidget):
                                  "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                                  "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
                                  "model": self.s["model"], "idle_pause_min": self.s["idle_pause_min"],
-                                 "small_rescan_sec": self.s["small_rescan_sec"]})
+                                 "small_rescan_sec": self.s["small_rescan_sec"],
+                                 "page_if_same": bool(not auto and self.q_shown and self.q_wait_frame is None
+                                                      and self._q_pages() > 1)})
             return
         self._scan_tab = "preps"
         job = {"rect": self.capture_rect(), "masks": self.own_window_masks(), "auto": auto,
@@ -1670,10 +1688,19 @@ class MainWindow(QWidget):
                 self.set_status(res.get("error", "Помилка"), "error", tab=T)
                 if not capture.has_screen_permission():
                     self.banner.show()
+            elif res.get("reason") == "same_screen":
+                self._q_page_next()
+                self.set_status(f"{time.strftime('%H:%M')} · " + self._q_page_text(), "ok", tab=T)
             return
         auto = res.get("auto")
         t = res["time"]
         pending = bool(res.get("ai_pending"))
+        if (not auto and res.get("same_screen") and self.q_shown and self.q_wait_frame is None
+                and self._q_pages() > 1):
+            # екран не змінився, а відповідь довша за вікно — показуємо наступну частину
+            self._q_page_next()
+            self.set_status(f"{time.strftime('%H:%M')} · " + self._q_page_text(), "ok", tab=T)
+            return
         items = []
         for m in res["matches"]:
             it = self.q_bank.by_id.get(m["qid"]) if self.q_bank else None
@@ -1691,11 +1718,12 @@ class MainWindow(QWidget):
                 # вже показані відповіді ШІ (якщо ШІ відповість інакше — картки оновить on_q_ai)
                 self.q_shown = items
                 self._q_render(items)
-            msg = f"Знайдено в базі: {len(items)} · {t:.2f} с"
+            msg = f"{time.strftime('%H:%M')} · знайдено в базі: {len(items)} · {t:.1f} с"
             if pending:
                 self.set_status(msg + " · ШІ дивиться решту…", "busy", tab=T)
             else:
-                self.set_status(msg, "ok", tab=T)
+                page = self._q_page_text()
+                self.set_status(msg + (" · " + page if page else ""), "ok", tab=T)
             return
         if pending:
             if not auto or not self.q_shown:
@@ -1757,6 +1785,7 @@ class MainWindow(QWidget):
             return
         self.q_shown = items
         self._q_render(items)
+        page = self._q_page_text()
         n_db = sum(1 for x in items if x[0] != "ai")
         n_ai = len(items) - n_db
         parts = []
@@ -1764,7 +1793,8 @@ class MainWindow(QWidget):
             parts.append(f"з бази: {n_db}")
         if n_ai:
             parts.append(f"відповідь ШІ: {n_ai}")
-        self.set_status(" · ".join(parts) + f" · {src}", "ok" if not n_ai else "warn", tab=T)
+        self.set_status(f"{time.strftime('%H:%M')} · " + " · ".join(parts) + f" · {src}"
+                        + (" · " + page if page else ""), "ok" if not n_ai else "warn", tab=T)
 
     def on_q_ai_error(self, frame: int, msg: str) -> None:
         if frame != self.q_wait_frame:
@@ -1807,8 +1837,8 @@ class MainWindow(QWidget):
         height = vp.height()
         if not self.res_stack.isVisible() or width < 120 or height < 120:
             return                                                     # вікно ще не показане
-        base = QuestionCard.BASE_PX
-        lo = max(7, min(base, int(self.s["q_min_font"])))
+        base = int(self.s["q_font_px"])
+        lo = max(8, min(base, int(self.s["q_min_px"])))
         sizes = list(range(base, lo - 1, -1)) if self.s["q_fit"] else [base]
         content = self.qscroll.widget()
         lay = content.layout()
@@ -1828,12 +1858,40 @@ class MainWindow(QWidget):
             c.ensurePolished()
             for w, _r, _m in c._parts:
                 w.ensurePolished()
+        self._q_total_h = 0
         for px in sizes:
             for c in cards:
                 c.set_px(px)
             lay.invalidate()
-            if total_height() <= height - 6:
+            self._q_total_h = total_height()
+            if self._q_total_h <= height - 6:
                 break
+
+    # ---- листання: відповідь не вміщається, а прокручувати руками не можна —
+    # повторне натискання кнопки / гарячої клавіші на тому самому екрані показує наступну частину
+    def _q_step(self) -> int:
+        return max(80, self.qscroll.viewport().height() - 40)
+
+    def _q_pages(self) -> int:
+        extra = getattr(self, "_q_total_h", 0) - self.qscroll.viewport().height()
+        return 1 if extra <= 6 else 1 + -(-extra // self._q_step())
+
+    def _q_page_text(self) -> str:
+        n = self._q_pages()
+        if n <= 1:
+            return ""
+        sb = self.qscroll.verticalScrollBar()
+        k = n if sb.value() >= sb.maximum() > 0 else 1 + round(sb.value() / self._q_step())
+        k = max(1, min(n, k))
+        hk = hotkey_text(self.s["hotkey"])
+        return f"частина {k}/{n} · {hk} — " + ("на початок" if k == n else "далі")
+
+    def _q_page_next(self) -> None:
+        sb = self.qscroll.verticalScrollBar()
+        if sb.value() >= sb.maximum():
+            sb.setValue(0)
+        else:
+            sb.setValue(min(sb.maximum(), sb.value() + self._q_step()))
 
     def eventFilter(self, obj, ev):  # noqa: N802
         if ev.type() == QEvent.Type.Resize and obj is getattr(self, "_q_vp", None):
@@ -1862,16 +1920,38 @@ class MainWindow(QWidget):
         self._q_show([("empty", text, busy)], [build])
 
     def _q_render(self, items: List) -> None:
+        """Підпитання одного питання, що стоять поруч, показуються однією карткою (одна шапка
+        замість кількох) — так на екран вміщається більше."""
         view, builders = [], []
-        for kind, it, ai_it in items:
+        px = int(self.s["q_font_px"])
+        k = 0
+        while k < len(items):
+            kind, it, ai_it = items[k]
+            if kind == "db" and it is not None and it.sub:
+                j = k
+                while (j + 1 < len(items) and items[j + 1][0] == "db" and items[j + 1][1] is not None
+                       and items[j + 1][1].sub and items[j + 1][1].parent is it.parent):
+                    j += 1
+                pid = it.qid.rsplit(".", 1)[0]
+                parent = self.q_bank.by_id.get(pid) if self.q_bank else None
+                if j > k and parent is not None and not parent.sub:
+                    nums = [str(x[1].sub["n"]) for x in items[k:j + 1]]
+                    allsubs = [str(sb["n"]) for sb in parent.parent["subs"]]
+                    only = None if nums == allsubs else nums
+                    view.append(("db", pid, tuple(nums)))
+                    builders.append(lambda parent=parent, only=only:
+                                    QuestionCard(item=parent, kind="db", px=px, only=only))
+                    k = j + 1
+                    continue
             if kind == "ai":
                 view.append(("ai", ai_it.get("question"), ai_it.get("choice"), ai_it.get("answer")))
             else:
                 view.append((kind, it.qid))
-            builders.append(lambda kind=kind, it=it, ai_it=ai_it: QuestionCard(item=it, ai_item=ai_it, kind=kind))
+            builders.append(lambda kind=kind, it=it, ai_it=ai_it:
+                            QuestionCard(item=it, ai_item=ai_it, kind=kind, px=px))
+            k += 1
         self._q_show(view, builders)
 
-    # ---------------------------------------------------------- відмальовка
     def _clear(self) -> None:
         while self.rl.count() > 1:
             it = self.rl.takeAt(0)

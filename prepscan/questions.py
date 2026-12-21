@@ -249,14 +249,17 @@ class QuestionBank:
                         extra_w += self.idf.get(w, 3.0)
             purity = min(1.0, hit_words / max(1, win_words))
             numbered = nums[i] == it.number
+            n_hit = sum(1 for lc in locs if any(j in lc for j in rng))
             if numbered:
-                # номер збігся: досить більшої частини (за вагою) слів — рятує рядки з помилками OCR
+                # номер збігся: досить частини слів — рятує рядки з помилками розпізнавання
                 if k <= 2:
                     ok = cov >= 0.6 and win_words <= k + 3 and span == 1
                 elif k == 3:
-                    ok = cov >= 0.6 and span <= 2 and win_words <= 3 * k + 4 and purity >= 0.3
+                    ok = (cov >= 0.6 or (cov >= 0.4 and n_hit >= 2)) and span <= 2 \
+                        and win_words <= 3 * k + 4 and purity >= 0.3
                 else:
-                    ok = cov >= 0.55 and win_words <= 3 * k + 8 and purity >= 0.3
+                    ok = (cov >= 0.55 or (cov >= 0.4 and n_hit >= 3)) and win_words <= 3 * k + 8 \
+                        and purity >= 0.3
             # короткі формулювання (1–2 стеми) — лише якщо рядок майже ними й вичерпується
             elif k <= 2:
                 ok = cov >= 0.999 and win_words <= k + 3 and span == 1

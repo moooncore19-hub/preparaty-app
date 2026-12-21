@@ -169,6 +169,10 @@ class Engine(QObject):
             if auto and unchanged:
                 self.q_result.emit({"skipped": True, "reason": "unchanged"})
                 return
+            if not auto and job.get("page_if_same") and frac < UNCHANGED_FRAC:
+                # той самий екран, відповідь довша за вікно — вікно покаже наступну частину
+                self.q_result.emit({"skipped": True, "reason": "same_screen"})
+                return
             self._q_last_sig = sig
             self._q_last_t = time.monotonic()
             self._frame += 1
@@ -186,6 +190,7 @@ class Engine(QObject):
             found = self.bank.match(texts, with_hidden=True) if texts else []
             matches = [m for m in found if not m.get("hidden")]
             res = {"frame": frame, "matches": matches, "time": time.perf_counter() - t0, "auto": auto,
+                   "same_screen": frac < UNCHANGED_FRAC,
                    "ocr": ocr_ok, "ocr_error": ocr_err, "n_lines": len(texts), "ai_pending": False}
             ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
             covered = set()
