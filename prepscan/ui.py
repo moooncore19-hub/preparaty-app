@@ -26,6 +26,7 @@ from .hotkey import HOTKEY_RULE, GlobalHotkey, hotkey_text, qt_mods_to_carbon, v
 from . import platform_win
 
 IS_WIN = sys.platform == "win32"
+AUTO_POLL_MS = 500          # авто-режим: як часто перевіряється екран (саме сканування — лише коли щось змінилося)
 IS_MAC = sys.platform == "darwin"
 from .paths import active_db_dir, bundled_data_dir, user_db_dir, user_dir
 from .settings import Settings
@@ -948,7 +949,10 @@ class MainWindow(QWidget):
         self.interval.setValue(int(self.s["interval"]))
         self.interval.setFixedWidth(90)
         self.interval.valueChanged.connect(self.on_interval)
-        row(g, "Інтервал авто-режиму", self.interval, "Незмінений екран пропускається")
+        row(g, "Авто-режим: рухоме зображення", self.interval,
+            "В авто-режимі екран перевіряється двічі на секунду, і пошук починається одразу, щойно на ньому "
+            "щось змінилося. Якщо ж зображення рухається безперервно (відео, камери в Zoom) — "
+            "пошук повторюється раз на стільки секунд")
         self.screen_cb = QComboBox()
         self._fill_screens()
         self.screen_cb.currentIndexChanged.connect(self.on_screen)
@@ -962,15 +966,6 @@ class MainWindow(QWidget):
         self.ontop = Toggle(bool(self.s["on_top"]))
         self.ontop.toggled.connect(lambda v: (self._set("on_top", v), self.apply_on_top()))
         row(g, "Поверх усіх вікон", self.ontop)
-        self.rescan_sp = QSpinBox()
-        self.rescan_sp.setRange(0, 600)
-        self.rescan_sp.setSuffix(" с")
-        self.rescan_sp.setValue(int(self.s["small_rescan_sec"]))
-        self.rescan_sp.setFixedWidth(90)
-        self.rescan_sp.valueChanged.connect(lambda v: self._set("small_rescan_sec", int(v)))
-        row(g, "Дрібні зміни на екрані", self.rescan_sp,
-            "Камери в Zoom, курсор, годинник: пошук по базі не частіше ніж раз на N с (0 — щоразу). "
-            "У ШІ дрібні зміни не відправляються")
 
         # --- вигляд
         g = group("Вигляд")
@@ -1237,9 +1232,6 @@ class MainWindow(QWidget):
 
     def on_interval(self, v: int) -> None:
         self._set("interval", int(v))
-        if self.s["mode"] == "auto":
-            self.timer.start(int(v) * 1000)
-        self._update_mode_text()
 
     def _ask_permission(self) -> None:
         capture.request_screen_permission()
@@ -1314,7 +1306,7 @@ class MainWindow(QWidget):
         self.seg_auto.setChecked(auto)
         self.seg_manual.setChecked(not auto)
         if auto:
-            self.timer.start(int(self.s["interval"]) * 1000)
+            self.timer.start(AUTO_POLL_MS)
             if self.ready:
                 self.trigger(auto=True)
         else:
@@ -1322,7 +1314,7 @@ class MainWindow(QWidget):
         self._update_mode_text()
 
     def _update_mode_text(self) -> None:
-        self.seg_auto.setText(f'Авто · {self.s["interval"]} с')
+        self.seg_auto.setText("Авто")
         hk = hotkey_text(self.s["hotkey"])
         self.scan_btn.setText(f"Сканувати екран     {hk}")
 
@@ -1583,7 +1575,7 @@ class MainWindow(QWidget):
                                  "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                                  "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
                                  "model": self.s["model"], "idle_pause_min": self.s["idle_pause_min"],
-                                 "small_rescan_sec": self.s["small_rescan_sec"],
+                                 "interval": self.s["interval"],
                                  "page_if_same": bool(not auto and self.q_shown and self.q_wait_frame is None
                                                       and self._q_pages() > 1)})
             return
@@ -1593,7 +1585,7 @@ class MainWindow(QWidget):
                "capture": self.s["capture"], "ai_enabled": self.s["ai_enabled"],
                "ai_in_auto": self.s["ai_in_auto"], "api_key": self.s["api_key"],
                "model": self.s["model"], "idle_pause_min": self.s["idle_pause_min"],
-               "small_rescan_sec": self.s["small_rescan_sec"], "ai_deep": self.s["ai_deep"]}
+               "interval": self.s["interval"], "ai_deep": self.s["ai_deep"]}
         self._scan(job)
 
     def on_result(self, res: Dict) -> None:
@@ -1664,7 +1656,10 @@ class MainWindow(QWidget):
             self.display_kind = "none"
             self.set_status(f"ШІ: нічого не знайдено · {src}", "warn", tab="preps")
             return
-        self._render([("ai", it) for it in items])
+        ids = ("ai", repr(items))
+        if not (r.get("cached") and self.display_kind == "ai" and self._shown_ids == ids):
+            self._render([("ai", it) for it in items])        # та сама здогадка — не збиваємо прокрутку
+            self._shown_ids = ids
         self.display_kind = "ai"
         self.set_status(f"Здогадка ШІ · {src}", "warn", tab="preps")
 
@@ -1712,10 +1707,9 @@ class MainWindow(QWidget):
             it = self.q_bank.by_id.get(m["qid"]) if self.q_bank else None
             if it is not None and not any(it is x[1] for x in items):
                 items.append(("db", it))
-        if pending:
-            self.q_wait_frame = res["frame"]
-        elif not auto:
-            self.q_wait_frame = None          # нове ручне сканування — стара відповідь ШІ вже не потрібна
+        # Чекаємо ШІ лише для цього кадру. Якщо для нового екрана ШІ не потрібен, відповідь, що ще в дорозі
+        # для попереднього, показувати вже не можна (вона збережеться і з'явиться, коли той екран повернеться).
+        self.q_wait_frame = res["frame"] if pending else None
         read = f"прочитано рядків: {res.get('n_lines', 0)}" if res.get("ocr") else "текст не прочитано"
         self._q_local = items
         if items:
@@ -1768,6 +1762,12 @@ class MainWindow(QWidget):
             self.set_status(note or f"{self._q_now()} · не знайдено · {read}", "warn", tab=T)
         elif note:
             self.set_status(note, "warn", tab=T)
+        elif self.q_shown:
+            # авто: на новому екрані питань не видно — відповідь лишаємо (її, можливо, саме читають),
+            # але чесно кажемо, що вона від попереднього екрана
+            self.set_status(f"{self._q_now()} · нових питань не видно — показано попередню відповідь", "warn", tab=T)
+        else:
+            self.set_status(f"{self._q_now()} · не знайдено · {read}", "warn", tab=T)
 
     def on_q_ai(self, r: Dict) -> None:
         T = "questions"

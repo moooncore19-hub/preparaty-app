@@ -10,7 +10,7 @@ from .paths import settings_path
 DEFAULTS: Dict[str, Any] = {
     "hotkey": dict(DEFAULT_HOTKEY),
     "mode": "manual",            # manual | auto
-    "interval": 5,               # сек, для авто-режиму
+    "interval": 5,               # авто: якщо екран рухається безперервно (відео) — пошук раз на N с
     "screen": "cursor",          # cursor | all | <номер екрана з 1>
     "quality": "high",           # high | fast
     "capture": "auto",           # auto | mss | screencapture
@@ -22,7 +22,6 @@ DEFAULTS: Dict[str, Any] = {
     "model": "claude-sonnet-5-5",
     "min_inliers": 10,
     "check_updates": True,
-    "small_rescan_sec": 5,       # авто: повторний пошук при дрібних змінах не частіше ніж раз на N с (0 = щоразу)
     "bg_preset": "graphite",     # колір фону
     "bg_custom": "#1B2333",      # свій колір фону
     "bg_pattern": "blobs",       # blobs | dots | lines | grid | none

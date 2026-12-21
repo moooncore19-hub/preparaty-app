@@ -17,17 +17,18 @@ from PySide6.QtCore import QObject, Signal, Slot
 
 from . import ai, ocr
 from .questions import QuestionBank, load_bank, mcq_lines, numbered_lines, question_lines, text_key, lead_number
-from .aiguard import AIGuard, NOVEL_FRAC, UNCHANGED_FRAC, diff_frac, is_blank, signature
-
-SMALL_CHANGE_RESCAN = 5.0
+from .aiguard import AIGuard, is_blank, signature
 from .capture import Capturer
 from .db import Database
 from .idle import seconds_since_input
 from .matcher import QUERY_MAX_SIDE, Matcher
 from .paths import bundled_data_dir, index_cache_path, user_dir
 from .version import __version__
+from .watch import Watch, change_grid
 
 AI_SKIP_TEXT = {"idle": "ШІ на паузі: немає активності", "seen": ""}
+Q_AI_BURST = 5            # «Питання», авто: стільки запитів до ШІ можна зробити одразу один за одним…
+Q_AI_REFILL = 6.0         # … а далі — не частіше одного на стільки секунд (запобіжник для витрат)
 
 
 def _os_name() -> str:
@@ -65,21 +66,21 @@ class Engine(QObject):
         self.matcher = Matcher()
         self.capturer = Capturer("auto")
         self.guard = AIGuard()
-        self._last_sig: Optional[np.ndarray] = None    # останній оброблений кадр
-        self._last_match_t = 0.0
+        self._w = Watch()                             # стеження за екраном: вкладка «Препарати»
+        self._qw = Watch()                            # … і вкладка «Питання»
+        self._grab_cost = 0.0                         # скільки триває один знімок екрана, с
+        self._poll_t = 0.0
         self._frame = 0
         self._catalog = ""
         self.bank: Optional[QuestionBank] = None
-        self._q_last_sig: Optional[np.ndarray] = None
-        self._q_last_t = 0.0
         self._q_cache: Dict[str, Dict] = {}          # ключ → відповідь ШІ
         self._q_inflight: Dict[str, int] = {}        # ключ → кадр, якому показати відповідь
         self._q_img_keys: deque = deque(maxlen=40)   # (відбиток екрана, ключ) — коли текст не читається
         self._q_lock = threading.Lock()
         self._q_ocr_proven = False                   # розпізнавання вже знаходило питання з бази
         self._q_err_until = 0.0                      # авто: пауза після помилки ШІ
-        self._q_img_last_t = 0.0                     # авто: останній знімок, відправлений у ШІ
-        self._q_img_sent: deque = deque(maxlen=40)   # відбитки екранів, уже відправлених у ШІ знімком
+        self._q_tokens = float(Q_AI_BURST)           # авто: скільки запитів до ШІ можна зробити поспіль
+        self._q_tok_t = time.monotonic()
 
     # ------------------------------------------------------------ база
     @Slot(str)
@@ -101,7 +102,7 @@ class Engine(QObject):
                                bundled_path=bundled)
             self.db = db
             self._catalog = ai.build_catalog(db.entries)
-            self._last_sig = None
+            self._w.reset()
             self.indexed.emit(len(items), len(db.entries))
         except Exception as e:
             traceback.print_exc()
@@ -148,7 +149,9 @@ class Engine(QObject):
 
     def _grab(self, job: Dict, neutral: bool = False):
         """Знімок екрана із зафарбованим власним вікном. neutral=True — зафарбовуємо кольором фону
-        екрана, а не чорним: великий чорний прямокутник заважає розпізнаванню тексту поруч."""
+        екрана, а не чорним: великий чорний прямокутник заважає розпізнаванню тексту поруч.
+        Повертає (знімок, зображення, прямокутники власного вікна в пікселях зображення)."""
+        t0 = time.perf_counter()
         self.capturer.method = job.get("capture", "auto")
         shot = self.capturer.grab(job["rect"])
         img = shot.image
@@ -156,11 +159,44 @@ class Engine(QObject):
         if neutral and job.get("masks"):
             fill = np.median(img[::16, ::16].reshape(-1, img.shape[2]), axis=0).astype(img.dtype)
         rx, ry = job["rect"][0], job["rect"][1]
+        pm = []
+        H, W = img.shape[:2]
         for (x, y, w, h) in job.get("masks", []):
-            x, y = int((x - rx) * shot.scale), int((y - ry) * shot.scale)
-            w, h = int(w * shot.scale), int(h * shot.scale)
-            img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] = fill
-        return shot, img
+            # із запасом у кілька пікселів: рамка й тінь вікна — теж «своє», а не зміна на екрані
+            x0, y0 = int((x - rx) * shot.scale) - 4, int((y - ry) * shot.scale) - 4
+            x1, y1 = int((x - rx + w) * shot.scale) + 4, int((y - ry + h) * shot.scale) + 4
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+            if x1 > x0 and y1 > y0:
+                img[y0:y1, x0:x1] = fill
+                pm.append((x0, y0, x1 - x0, y1 - y0))
+        self._grab_cost = time.perf_counter() - t0
+        return shot, img, pm
+
+    def _poll(self, w: Watch, job: Dict, neutral: bool):
+        """Авто-режим: знімок і рішення, чи сканувати. Повертає (знімок, зображення, маски) або None."""
+        now = time.monotonic()
+        # повільний спосіб знімка (запасний, через системну утиліту) — перевіряємо рідше
+        if w.ref is not None and now - self._poll_t < 4.0 * self._grab_cost:
+            return None
+        self._poll_t = now
+        shot, img, pm = self._grab(job, neutral=neutral)
+
+        def again():
+            _s, i2, m2 = self._grab(job, neutral=neutral)
+            return i2, m2
+
+        go, img, pm = w.decide(img, pm, float(job.get("interval", 5)), again)
+        return (shot, img, pm) if go else None
+
+    def _q_token(self) -> bool:
+        """Авто-режим: чи можна зараз зробити ще один запит до ШІ (кілька поспіль, далі — з паузою)."""
+        now = time.monotonic()
+        self._q_tokens = min(float(Q_AI_BURST), self._q_tokens + (now - self._q_tok_t) / Q_AI_REFILL)
+        self._q_tok_t = now
+        if self._q_tokens >= 1.0:
+            self._q_tokens -= 1.0
+            return True
+        return False
 
     # ------------------------------------------------------------ питання
     @Slot(dict)
@@ -168,24 +204,26 @@ class Engine(QObject):
         if self.bank is None:
             self.q_result.emit({"skipped": True, "reason": "not_ready"})
             return
+        scanned = None
         try:
             auto = bool(job.get("auto"))
             t0 = time.perf_counter()
-            shot, img = self._grab(job, neutral=True)
-            sig = signature(img)
-            frac = diff_frac(sig, self._q_last_sig)
-            unchanged = frac < UNCHANGED_FRAC or (
-                auto and frac < NOVEL_FRAC
-                and time.monotonic() - self._q_last_t < float(job.get("small_rescan_sec", SMALL_CHANGE_RESCAN)))
-            if auto and unchanged:
-                self.q_result.emit({"skipped": True, "reason": "unchanged"})
-                return
-            if not auto and job.get("page_if_same") and frac < UNCHANGED_FRAC:
+            if auto:
+                got = self._poll(self._qw, job, neutral=True)
+                if got is None:
+                    self.q_result.emit({"skipped": True, "reason": "unchanged", "why": self._qw.why})
+                    return
+                shot, img, pm = got
+                t0 = time.perf_counter()
+            else:
+                shot, img, pm = self._grab(job, neutral=True)
+            g = change_grid(img, self._qw.ref, pm + self._qw.ref_masks) if self._qw.ref is not None else None
+            same_screen = g is not None and int(g.sum()) <= 6        # не змінилося нічого, крім курсора введення
+            if not auto and job.get("page_if_same") and same_screen:
                 # той самий екран, відповідь довша за вікно — вікно покаже наступну частину
                 self.q_result.emit({"skipped": True, "reason": "same_screen"})
                 return
-            self._q_last_sig = sig
-            self._q_last_t = time.monotonic()
+            scanned = (img, pm)
             self._frame += 1
             frame = self._frame
             texts: List[str] = []
@@ -200,7 +238,7 @@ class Engine(QObject):
             found = self.bank.match(texts, with_hidden=True) if texts else []
             matches = [m for m in found if not m.get("hidden")]
             res = {"frame": frame, "matches": matches, "time": time.perf_counter() - t0, "auto": auto,
-                   "same_screen": frac < UNCHANGED_FRAC,
+                   "same_screen": same_screen, "why": self._qw.why if auto else "manual",
                    "ocr": ocr_ok, "ocr_error": ocr_err, "n_lines": len(texts), "ai_pending": False}
             ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
             # «чистий» збіг — формулювання прочитано майже дослівно (а не вгадано за номером і схожими
@@ -223,24 +261,27 @@ class Engine(QObject):
             trusted = ocr_ok and bool(texts) and (strong or (auto and self._q_ocr_proven and ocr.cyr_share(texts) >= 0.5))
             if not trusted:
                 mode = "image"
-                if auto:
-                    want = bool(job.get("ai_in_auto")) and _has_content(img)
-                else:
-                    want = _has_content(img)
-            elif auto:
-                want = bool(job.get("ai_in_auto")) and bool(qlines or mcq)
+                want = _has_content(img)
             else:
                 want = bool(qlines or mcq or nlines or not matches)
             if want and not ai_ok:
-                res["ai_hint"] = True
+                if not auto or (job.get("ai_in_auto") and (mode == "image" or qlines or mcq)):
+                    res["ai_hint"] = True
                 want = False
+            # may_send — чи можна робити НОВИЙ (платний) запит; готову відповідь із кешу показуємо завжди
+            may_send = True
             if want and auto:
                 idle_limit = float(job.get("idle_pause_min", 10)) * 60.0
-                if idle_limit > 0 and seconds_since_input() > idle_limit:
+                if not job.get("ai_in_auto"):
+                    may_send = False
+                elif mode == "text" and not (qlines or mcq):
+                    may_send = False                          # авто: сам ШІ питаємо лише про явні питання й тести
+                elif idle_limit > 0 and seconds_since_input() > idle_limit:
                     res["ai_note"] = AI_SKIP_TEXT["idle"]
-                    want = False
+                    may_send = False
                 elif time.monotonic() < self._q_err_until:
-                    want = False                              # щойно була помилка ШІ — не спамимо запитами
+                    may_send = False                          # щойно була помилка ШІ — не спамимо запитами
+                    self._qw.force_at = self._q_err_until + 0.5   # … але цей екран потім перевіримо ще раз
             cached = None
             send = False
             key = ""
@@ -251,33 +292,44 @@ class Engine(QObject):
                     payload = {"text": "\n".join(texts),
                                "known": [self.bank.by_id[m["qid"]].text for m in found]}
                 else:
-                    raw = texts
+                    raw, have_raw = texts, bool(texts)
                     if not raw and not ocr_err and ocr.status().get("backend"):
                         try:      # розпізнавання без кирилиці: текст непридатний для пошуку, але за ним
                             raw = [t for t, _ in ocr.recognize(img)]      # видно, чи змінився екран
+                            have_raw = True
                         except Exception:
                             raw = []
-                    key = self._q_img_key(img, sig, raw, frame, auto)
+                    key = self._q_img_key(img, raw, have_raw, frame, auto)
                     payload = {"img": img.copy()}
+                    if not key:
+                        want = False            # авто: на екрані немає тексту — питати ШІ нема про що
+            if want:
                 with self._q_lock:
                     if key in self._q_cache:
                         cached = dict(self._q_cache[key], frame=frame, cached=True, time=0.0)
                     elif key in self._q_inflight:
                         self._q_inflight[key] = frame         # запит уже в дорозі — покажемо цьому кадру
-                    elif mode == "image" and auto and (
-                            time.monotonic() - self._q_img_last_t < 20.0
-                            or any(diff_frac(sig, s0) < NOVEL_FRAC for s0 in self._q_img_sent)):
-                        # авто: знімок у ШІ — лише для справді нового екрана і не частіше ніж раз на 20 с
+                    elif not may_send:
                         want = False
+                    elif auto and not self._q_token():
+                        # авто: кілька нових екранів поспіль ШІ вже прочитав — коротка пауза (витрати);
+                        # цей екран перевіримо ще раз за кілька секунд, навіть якщо він не зміниться
+                        want = False
+                        res["ai_note"] = "ШІ: коротка пауза між запитами…"
+                        self._qw.force_at = time.monotonic() + Q_AI_REFILL * (1.0 - self._q_tokens) + 0.2
                     else:
                         self._q_inflight[key] = frame
                         send = True
-                        if mode == "image":
-                            self._q_img_last_t = time.monotonic()
-                            self._q_img_sent.append(sig)
-                res["ai_pending"] = want
-                res["ai_mode"] = mode
+                        res.pop("ai_note", None)
+            if want:
+                res.pop("ai_note", None)
+            res["ai_pending"] = want
+            res["ai_mode"] = mode
             self._diag_scan(res, texts, found, mode if want else "-", ocr_err)
+            # підсумок сканування: якщо дрібна зміна на екрані його не змінила, на те саме місце
+            # стеження більше не реагуватиме (курсор введення, годинник)
+            self._qw.commit(img, pm, (tuple(m["qid"] for m in matches), key if want else ""))
+            scanned = None
             # спершу результат сканування, потім (у фоні) запит до ШІ — щоб відповідь ШІ ніколи
             # не прийшла у вікно раніше за результат, якого вона стосується
             self.q_result.emit(res)
@@ -289,33 +341,34 @@ class Engine(QObject):
                                  args=(frame, key, mode, payload, job["api_key"], job["model"])).start()
         except Exception as e:
             traceback.print_exc()
+            if scanned is not None:                 # щоб той самий кадр не сканувався (з помилкою) знову й знову
+                self._qw.commit(scanned[0], scanned[1], ("error", str(e)))
             self.q_result.emit({"skipped": True, "reason": "error", "error": str(e)})
 
-    def _q_img_key(self, img: np.ndarray, sig: np.ndarray, raw_lines: List[str], frame: int, auto: bool) -> str:
-        """Ключ кешу, коли питання читає ШІ зі знімка.
-        Якщо розпізнавання дає хоч якийсь текст (без кирилиці — «кракозябри») — ключем є довгі рядки
-        цього тексту: вони змінюються разом з питанням і не залежать від камер Zoom чи курсора.
-        Інакше — відбиток екрана: дрібний (текст займає мало пікселів) для ручного сканування,
-        грубий в авто-режимі (щоб рух на екрані не запускав платні запити)."""
-        long = [re.sub(r"[\W\d_]+", "", t).lower() for t in raw_lines if len(t.split()) >= 4]
-        long = [t for t in long if len(t) >= 12]
-        if long:
-            return "g:" + hashlib.sha1("\n".join(long).encode("utf-8")).hexdigest()
+    def _q_img_key(self, img: np.ndarray, raw_lines: List[str], have_raw: bool, frame: int, auto: bool) -> str:
+        """Ключ кешу, коли питання читає ШІ зі знімка: однаковий ключ — той самий екран, запит не повторюємо.
+        Якщо розпізнавання дає хоч якийсь текст (без кирилиці — «кракозябри») — ключем є рядки цього
+        тексту: вони змінюються разом з питанням і не залежать від камер Zoom чи годинника.
+        В авто-режимі без жодного тексту на екрані повертає "" (нема чого читати).
+        Якщо розпізнавання немає зовсім — ключем є дрібний відбиток екрана."""
+        norm = [re.sub(r"[\W\d_]+", "", t).lower() for t in raw_lines]
+        long = [n for n, t in zip(norm, raw_lines) if len(t.split()) >= 4 and len(n) >= 12]
+        pick = long or ([n for n in norm if len(n) >= 6] if auto else [])
+        if pick:
+            return "g:" + hashlib.sha1("\n".join(pick).encode("utf-8")).hexdigest()
+        if auto and have_raw:
+            return ""
         fine = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (256, 160), interpolation=cv2.INTER_AREA)
+        limit = 0.02 if auto else 0.003       # авто: рух у маленькому вікні відео — ще не новий екран
         best, best_d = None, 1.0
-        for s0, f0, k0 in self._q_img_keys:
-            if auto:
-                d = diff_frac(sig, s0)
-                same = d < NOVEL_FRAC
-            else:
-                d = float((cv2.absdiff(fine, f0) > 10).mean())
-                same = d < 0.003
-            if same and d < best_d:
+        for f0, k0 in self._q_img_keys:
+            d = float((cv2.absdiff(fine, f0) > 10).mean())
+            if d < limit and d < best_d:
                 best, best_d = k0, d
         if best is not None:
             return best
         key = f"i:{frame}"
-        self._q_img_keys.append((sig, fine, key))
+        self._q_img_keys.append((fine, key))
         return key
 
     def _run_q_ai(self, frame: int, key: str, mode: str, payload: Dict, api_key: str, model: str) -> None:
@@ -411,7 +464,8 @@ class Engine(QObject):
                    f"використано мови: {st.get('used') or '-'} · перевірка на зразку: {st.get('probe') or '-'}",
                    f"Мови системи: {', '.join(st.get('langs') or []) or '-'}",
                    f"Помилка розпізнавання: {ocr_err or st.get('error') or '-'}",
-                   f"Рядків: {len(texts)} · час: {res.get('time', 0):.2f} с · авто: {res.get('auto')} · "
+                   f"Рядків: {len(texts)} · час: {res.get('time', 0):.2f} с · авто: {res.get('auto')} "
+                   f"(причина сканування: {res.get('why')}) · "
                    f"текст уже підтверджувався: {self._q_ocr_proven} · ШІ: {mode if res.get('ai_pending') else 'не потрібен / вимкнено'}",
                    "", "Знайдено в базі:"]
             out += [f"  {m['qid']}  (рядок {m['line']}, збіг {m['score']}"
@@ -443,26 +497,26 @@ class Engine(QObject):
         if self.db is None or not self.matcher.ready:
             self.result.emit({"skipped": True, "reason": "not_ready"})
             return
+        scanned = None
         try:
             auto = bool(job.get("auto"))
             t0 = time.perf_counter()
-            shot, img = self._grab(job)
-
+            if auto:
+                # екран перевіряється часто; пошук запускається, щойно на ньому змінився хоч один піксель
+                # і зображення заспокоїлось (відео, камери Zoom — раз на «інтервал»)
+                got = self._poll(self._w, job, neutral=False)
+                if got is None:
+                    self.result.emit({"skipped": True, "reason": "unchanged", "why": self._w.why})
+                    return
+                shot, img, pm = got
+                t0 = time.perf_counter()
+            else:
+                shot, img, pm = self._grab(job)
+            scanned = (img, pm)
             sig = signature(img)
-            frac_last = diff_frac(sig, self._last_sig)
-            # дрібні зміни (відео-плитки Zoom, курсор, годинник) перезапускають пошук не частіше
-            # ніж раз на small_rescan_sec с (налаштовується; 0 — на кожному такті)
-            unchanged = frac_last < UNCHANGED_FRAC or (
-                auto and frac_last < NOVEL_FRAC
-                and time.monotonic() - self._last_match_t < float(job.get("small_rescan_sec", SMALL_CHANGE_RESCAN)))
-            if auto and unchanged:
-                self.result.emit({"skipped": True, "reason": "unchanged"})
-                return
 
             ai_ok = bool(job.get("ai_enabled") and job.get("api_key"))
 
-            self._last_sig = sig
-            self._last_match_t = time.monotonic()
             self._frame += 1
             max_side = QUERY_MAX_SIDE if job.get("quality", "high") == "high" else 2000
             matches, _st = self.matcher.find(img, max_side=max_side,
@@ -473,7 +527,10 @@ class Engine(QObject):
                     out.append({"entry_id": eid, "image": m.image_id, "confidence": m.confidence,
                                 "inliers": m.inliers, "box": m.box})
             res = {"frame": self._frame, "matches": out, "time": time.perf_counter() - t0,
-                   "method": shot.method, "auto": auto, "ai_pending": False}
+                   "method": shot.method, "auto": auto, "ai_pending": False,
+                   "why": self._w.why if auto else "manual"}
+            self._w.commit(img, pm, tuple(sorted({o["entry_id"] for o in out})))
+            scanned = None
             cached = None
             if not out:
                 if job.get("ai_enabled") and not job.get("api_key"):
@@ -485,6 +542,8 @@ class Engine(QObject):
                 self.ai_result.emit(cached)   # після result, щоб інтерфейс уже знав номер кадру
         except Exception as e:
             traceback.print_exc()
+            if scanned is not None:
+                self._w.commit(scanned[0], scanned[1], ("error", str(e)))
             self.result.emit({"skipped": True, "reason": "error", "error": str(e)})
 
     def _decide_ai(self, res: Dict, img: np.ndarray, sig: np.ndarray, job: Dict,

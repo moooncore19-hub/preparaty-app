@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -31,12 +32,32 @@ def _mss_cls():
     return getattr(mss, "MSS", None) or mss.mss
 
 
+_tls = threading.local()
+
+
 def _grab_mss(rect: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
+    """Знімок через mss. Об'єкт mss тримаємо відкритим (свій у кожному потоці): в авто-режимі екран
+    перевіряється двічі на секунду, і щоразу відкривати його заново — зайва робота."""
     x, y, w, h = rect
-    with _mss_cls()() as sct:
-        raw = sct.grab({"left": int(x), "top": int(y), "width": int(w), "height": int(h)})
-        img = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(raw.height, raw.width, 4)
-        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    box = {"left": int(x), "top": int(y), "width": int(w), "height": int(h)}
+    for attempt in (0, 1):
+        sct = getattr(_tls, "sct", None)
+        if sct is None:
+            sct = _tls.sct = _mss_cls()()
+        try:
+            raw = sct.grab(box)
+            img = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(raw.height, raw.width, 4)
+            return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+        except Exception:
+            # змінилися монітори / роздільність — відкриваємо заново і пробуємо ще раз
+            try:
+                sct.close()
+            except Exception:
+                pass
+            _tls.sct = None
+            if attempt:
+                raise
+    return None
 
 
 def _grab_screencapture(rect: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
