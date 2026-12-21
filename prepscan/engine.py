@@ -58,6 +58,7 @@ class Engine(QObject):
     q_result = Signal(dict)
     q_ai_result = Signal(dict)
     q_ai_error = Signal(int, str)
+    q_asked = Signal(int)                # кадр, для якого ШІ відповідає на почуте питання
     q_check = Signal(bool, str)          # перевірка розпізнавання тексту: вдалося, пояснення
 
     def __init__(self) -> None:
@@ -324,6 +325,26 @@ class Engine(QObject):
             if scanned is not None:                 # щоб той самий кадр не сканувався (з помилкою) знову й знову
                 self._qw.commit(scanned[0], scanned[1])
             self.q_result.emit({"skipped": True, "reason": "error", "error": str(e)})
+
+    @Slot(dict)
+    def ask_text(self, job: Dict) -> None:
+        """Питання, почуте голосом, якого немає в базі: відповідає ШІ (з тим самим кешем)."""
+        self._frame += 1
+        frame, text = self._frame, str(job["text"])
+        key = "v:" + text_key([text])
+        self.q_asked.emit(frame)
+        with self._q_lock:
+            cached = dict(self._q_cache[key], frame=frame, cached=True, time=0.0) if key in self._q_cache else None
+            busy = key in self._q_inflight
+            if cached is None:
+                self._q_inflight[key] = frame
+        if cached is not None:
+            self.q_ai_result.emit(cached)
+        elif not busy:
+            self.guard.session_calls += 1
+            threading.Thread(target=self._run_q_ai, daemon=True,
+                             args=(frame, key, "text", {"text": text, "rest": [text], "lines": []},
+                                   job["api_key"], job["model"])).start()
 
     def _q_img_key(self, img: np.ndarray, raw_lines: List[str], have_raw: bool, frame: int, auto: bool) -> str:
         """Ключ кешу, коли питання читає ШІ зі знімка: однаковий ключ — той самий екран, запит не повторюємо.

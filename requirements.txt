@@ -13,3 +13,8 @@ winrt-Windows.Globalization>=2.0; sys_platform == "win32"
 winrt-Windows.Graphics.Imaging>=2.0; sys_platform == "win32"
 winrt-Windows.Media.Ocr>=2.0; sys_platform == "win32"
 winrt-Windows.Storage.Streams>=2.0; sys_platform == "win32"
+# голос (вкладка «Питання», опція): мікрофон і звук комп'ютера
+sounddevice>=0.4.6
+pyobjc-framework-ScreenCaptureKit>=10; sys_platform == "darwin"
+pyobjc-framework-CoreMedia>=10; sys_platform == "darwin"
+PyAudioWPatch>=0.2.12.6; sys_platform == "win32"

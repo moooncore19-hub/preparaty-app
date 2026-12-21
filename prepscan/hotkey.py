@@ -43,9 +43,11 @@ WIN_MOD_NAMES = [(CTRL, "Ctrl"), (OPT, "Alt"), (SHIFT, "Shift"), (CMD, "Win")]
 if IS_WIN:
     F_KEYS = set(range(0x70, 0x88))
     DEFAULT_HOTKEY = {"keycode": 0x53, "mods": CTRL | OPT}  # Ctrl+Alt+S
+    DEFAULT_VOICE_HOTKEY = {"keycode": 0x44, "mods": CTRL | OPT}  # Ctrl+Alt+D
 else:
     F_KEYS = {k for k, v in KEY_NAMES.items() if v.startswith("F") and v[1:].isdigit()}
     DEFAULT_HOTKEY = {"keycode": 1, "mods": CTRL | OPT}  # ⌃⌥S
+    DEFAULT_VOICE_HOTKEY = {"keycode": 2, "mods": CTRL | OPT}  # ⌃⌥D
 
 
 def hotkey_text(hk: Dict) -> str:
@@ -100,8 +102,12 @@ _HANDLER = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ct
 class _MacHotkey:
     """Carbon (macOS). callback викликається в головному потоці."""
 
+    _next_id = 1
+
     def __init__(self, callback: Callable[[], None]) -> None:
         self.callback = callback
+        self.hid = _MacHotkey._next_id             # у програмі кілька комбінацій — розрізняємо їх за номером
+        _MacHotkey._next_id += 1
         self._ref = ctypes.c_void_p()
         self._handler_ref = ctypes.c_void_p()
         self._cb = None
@@ -123,9 +129,19 @@ class _MacHotkey:
                                               ctypes.POINTER(ctypes.c_void_p)]
             c.UnregisterEventHotKey.restype = ctypes.c_int32
             c.UnregisterEventHotKey.argtypes = [ctypes.c_void_p]
+            c.GetEventParameter.restype = ctypes.c_int32
+            c.GetEventParameter.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                            ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p]
             self._carbon = c
 
-            def _on_event(_call_ref, _event, _user):
+            def _on_event(_call_ref, event, _user):
+                # подію отримують обробники всіх комбінацій: чужу передаємо далі, інакше одна
+                # гаряча клавіша «з'їдала» б натискання іншої
+                got = _EventHotKeyID()
+                err = c.GetEventParameter(event, int.from_bytes(b"----", "big"), int.from_bytes(b"hkid", "big"),
+                                          None, ctypes.sizeof(got), None, ctypes.byref(got))
+                if (got.id if err == 0 else 1) != self.hid:
+                    return -9874                   # eventNotHandledErr
                 try:
                     self.callback()
                 except Exception:
@@ -144,7 +160,7 @@ class _MacHotkey:
         self.unregister()
         if not self.available:
             return False
-        hid = _EventHotKeyID(int.from_bytes(b"PRSC", "big"), 1)
+        hid = _EventHotKeyID(int.from_bytes(b"PRSC", "big"), self.hid)
         err = self._carbon.RegisterEventHotKey(int(hk["keycode"]), int(hk["mods"]), hid,
                                                self._carbon.GetApplicationEventTarget(), 0,
                                                ctypes.byref(self._ref))

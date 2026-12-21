@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any, Dict
 
-from .hotkey import DEFAULT_HOTKEY
+from .hotkey import DEFAULT_HOTKEY, DEFAULT_VOICE_HOTKEY
 from .paths import settings_path
 
 DEFAULTS: Dict[str, Any] = {
@@ -29,6 +29,18 @@ DEFAULTS: Dict[str, Any] = {
     "idle_pause_min": 10,        # пауза ШІ в авто-режимі після N хв бездіяльності (0 = ніколи)
     "tab": "preps",              # preps | questions
     "q_detail": "m",             # «Питання»: обсяг відповіді — m середній | s короткий | a повний
+    "q_feed": False,             # «Питання»: стрічка — нові відповіді зверху, старі лишаються нижче
+    "voice_on": False,           # голос: слухати питання (опція)
+    "voice_source": "mic",       # mic | sys (звук комп'ютера) | both
+    "voice_device": "",          # назва мікрофона ("" — системний)
+    "voice_via": "site",         # розпізнавання: site (сервер сайту, пароль) | openai (свій ключ)
+    "voice_url": "",             # адреса сервера сайту ("" — стандартна)
+    "voice_pw": "",
+    "voice_key": "",
+    "voice_auto": True,          # автопідказки
+    "voice_sens": "high",        # max | high | mid | low
+    "voice_win": 5,              # «Що сказали?»: скільки секунд назад
+    "voice_hotkey": dict(DEFAULT_VOICE_HOTKEY),
     "q_ai_limit": 15,            # «Питання»: скільки секунд чекати на ШІ (0 = без ліміту)
     "q_font_px": 14,             # «Питання»: розмір тексту відповіді, px
     "q_fit": True,               # зменшувати шрифт, щоб відповідь вміщалася у вікно без прокрутки

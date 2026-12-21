@@ -24,6 +24,8 @@ from .db import Database, parse_docx
 from .engine import Engine
 from .hotkey import HOTKEY_RULE, GlobalHotkey, hotkey_text, qt_mods_to_carbon, valid_hotkey
 from . import platform_win
+from .voice import SITE_URL, Voice, list_mics
+from .voiceq import load_index
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -94,6 +96,7 @@ QPushButton#Hotkey {{ font-size: 14px; font-weight: 650; min-width: 110px; }}
 QPushButton#Hotkey[recording="true"] {{ border: 1px solid {ACCENT}; color: {ACCENT}; }}
 QPushButton#Link {{ background: transparent; border: none; color: {ACCENT}; padding: 2px 0; text-align: left; }}
 
+QFrame#VoiceBar {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 13px; }}
 QFrame#SegBox {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 17px; }}
 QFrame#Card {{ background: {GLASS}; border: 1px solid {EDGE}; border-top-color: {EDGE_TOP}; border-radius: 22px; }}
 QFrame#Card[kind="ai"] {{ border: 1px solid rgba(255,196,107,70); border-top-color: rgba(255,214,150,120); }}
@@ -192,7 +195,7 @@ class Toggle(QAbstractButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(38, 22)
         self._pos = 1.0 if checked else 0.0
-        self._anim = QPropertyAnimation(self, b"pos", self)
+        self._anim = QPropertyAnimation(self, b"knob", self)     # не «pos»: це положення самого віджета
         self._anim.setDuration(140)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.toggled.connect(self._animate)
@@ -210,7 +213,7 @@ class Toggle(QAbstractButton):
         self._pos = v
         self.update()
 
-    pos = Property(float, _get, _set)
+    knob = Property(float, _get, _set)
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
@@ -251,6 +254,56 @@ class Dot(QWidget):
         p.setBrush(QColor(self.COLORS.get(self.level, FAINT)))
         p.drawEllipse(QRectF(0, 0, 8, 8))
         p.end()
+
+
+class LevelMeter(QWidget):
+    """Рівень звуку: видно, що програма чує."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(34, 14)
+        self.v, self.voice = 0.0, False
+        self.off = False
+
+    def set_level(self, v: float, voice: bool) -> None:
+        v = max(v, self.v * 0.75) if v < self.v else v
+        if abs(v - self.v) > 0.01 or voice != self.voice:
+            self.v, self.voice = v, voice
+            self.update()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        lit = 0 if self.off else round(self.v * 6)
+        for i in range(6):
+            c = QColor(GREEN if self.voice else MUTED) if i < lit else QColor(255, 255, 255, 34)
+            p.setBrush(c)
+            h = 4 + i * 2
+            p.drawRoundedRect(QRectF(i * 6, 14 - h, 4, h), 1.5, 1.5)
+        p.end()
+
+
+class ElidedLabel(QLabel):
+    """Один рядок: довгий текст скорочується зліва (важливі останні слова)."""
+
+    def __init__(self, role: str) -> None:
+        super().__init__("")
+        self.setProperty("role", role)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._full = ""
+
+    def set_full(self, text: str) -> None:
+        self._full = text
+        self.setToolTip(text)
+        self._fit()
+
+    def _fit(self) -> None:
+        self.setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideLeft, max(10, self.width() - 2)))
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit()
 
 
 class HotkeyButton(QPushButton):
@@ -623,6 +676,9 @@ class MainWindow(QWidget):
     req_qscan = Signal(dict)
     req_qload = Signal()
     req_qcheck = Signal()
+    req_qask = Signal(dict)
+    voice_key_pressed = Signal()
+    mics_found = Signal(list)
     upd_found = Signal(object, bool)      # UpdateInfo|None, ручна перевірка
     upd_error = Signal(str, bool)
     upd_progress = Signal(int, int)
@@ -656,6 +712,13 @@ class MainWindow(QWidget):
         self._q_limit.setSingleShot(True)
         self._q_limit.timeout.connect(self._on_q_limit)
         self.q_shown: List = []
+        self.q_feed: List[Dict] = []              # стрічка відповідей: [{"key", "items", "sheet"}], нові — перші
+        self._q_screen: set = set()               # що знайдено на екрані останнього разу (авто не показує те саме двічі)
+        self._q_wait_auto = False
+        self.q_voice_frame = None                 # кадр, для якого ШІ відповідає на почуте питання
+        self._v_limit = QTimer(self)
+        self._v_limit.setSingleShot(True)
+        self._v_limit.timeout.connect(self._on_v_limit)
         self.current_frame = 0
         self.has_matches = False
         self.ai_wait_frame = None
@@ -684,8 +747,24 @@ class MainWindow(QWidget):
         self.req_qload.connect(self.engine.load_questions)
         self.req_qcheck.connect(self.engine.check_ocr)
         self.engine.q_check.connect(self.on_q_check)
+        self.req_qask.connect(self.engine.ask_text)
+        self.engine.q_asked.connect(self._on_q_asked)
         self._load = self.req_load.emit
         self._scan = self.req_scan.emit
+
+        # голос (опція): слухає лише коли ввімкнено в налаштуваннях і відкрито вкладку «Питання»
+        self.voice = Voice()
+        self.voice.state.connect(self.on_voice_state)
+        self.voice.level.connect(self.on_voice_level)
+        self.voice.heard.connect(self.on_voice_heard)
+        self.voice.hit.connect(self.on_voice_hit)
+        self.voice.miss.connect(self.on_voice_miss)
+        self.voice.tested.connect(self.on_voice_tested)
+        self.voice.usage.connect(self.on_voice_usage)
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setSingleShot(True)
+        self._voice_timer.setInterval(350)
+        self._voice_timer.timeout.connect(self.apply_voice)
 
         self.stack = QStackedWidget()
         root = QVBoxLayout(self)
@@ -700,6 +779,9 @@ class MainWindow(QWidget):
         self.hotkey_pressed.connect(lambda: self.trigger(auto=False))
         self.hotkey = GlobalHotkey(self.hotkey_pressed.emit)
         self._local_shortcut: Optional[QShortcut] = None
+        self.voice_key_pressed.connect(self.voice_replay)
+        self.voice_hotkey = GlobalHotkey(self.voice_key_pressed.emit)
+        self.mics_found.connect(self._on_mics)
         self.apply_hotkey()
         self.apply_mode()
         self.apply_on_top(first=True)
@@ -853,7 +935,38 @@ class MainWindow(QWidget):
         st.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.status_lb = label("", "muted")
         st.addWidget(self.status_lb, 1)
+        self.q_clear = QPushButton("Очистити")
+        self.q_clear.setObjectName("Link")
+        self.q_clear.setToolTip("Прибрати всі відповіді зі стрічки")
+        self.q_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.q_clear.clicked.connect(self._feed_clear)
+        self.q_clear.hide()
+        st.addWidget(self.q_clear)
         lay.addLayout(st)
+
+        self.voice_bar = QFrame()
+        self.voice_bar.setObjectName("VoiceBar")
+        vb = QHBoxLayout(self.voice_bar)
+        vb.setContentsMargins(12, 3, 4, 3)
+        vb.setSpacing(8)
+        self.v_meter = LevelMeter()
+        vb.addWidget(self.v_meter, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.v_heard = ElidedLabel("faint")
+        vb.addWidget(self.v_heard, 1)
+        self.v_replay = QPushButton("Що сказали?")
+        self.v_pause = QPushButton("Пауза")
+        self.v_pause.setCheckable(True)
+        for b in (self.v_replay, self.v_pause):
+            b.setObjectName("Seg")
+            b.setStyleSheet("padding: 5px 11px; font-size: 12px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            vb.addWidget(b)
+        self.v_replay.clicked.connect(self.voice_replay)
+        self.v_pause.toggled.connect(self.voice_pause)
+        self.v_pause.setToolTip("Поки натиснуто, почуте не змінює відповідей на екрані й нікуди не надсилається")
+        self.voice_bar.hide()
+        lay.addWidget(self.voice_bar)
 
         self.res_stack = QStackedWidget()
         self.scroll, self.rl = self._make_results()
@@ -1075,6 +1188,10 @@ class MainWindow(QWidget):
         self.q_limit_sp.valueChanged.connect(lambda v: self._set("q_ai_limit", int(v)))
         row(g, "Скільки чекати на ШІ", self.q_limit_sp,
             "Лише для питань, яких немає в базі. 0 — без ліміту")
+        self.q_feed_tg = Toggle(bool(self.s["q_feed"]))
+        self.q_feed_tg.toggled.connect(self._feed_toggle)
+        row(g, "Стрічка відповідей", self.q_feed_tg,
+            "Нова відповідь з'являється зверху, а попередні не зникають — зсуваються вниз")
         self.q_px_cb = QComboBox()
         for px in range(11, 21):
             self.q_px_cb.addItem(f"{px} px", px)
@@ -1112,6 +1229,8 @@ class MainWindow(QWidget):
         self.q_diag_btn = QPushButton("Показати діагностику останнього сканування")
         self.q_diag_btn.clicked.connect(self._q_diag)
         g.addWidget(self.q_diag_btn)
+
+        self._build_voice_settings(group("Голос"), row)
 
         # --- база
         g = group("База препаратів")
@@ -1164,13 +1283,164 @@ class MainWindow(QWidget):
         st = ocr.status()
         self.q_install.setVisible(IS_WIN and not st.get("cyrillic"))
 
+    def _build_voice_settings(self, g, row) -> None:
+        def combo(items, key: str, width: int, after=None) -> QComboBox:
+            cb = QComboBox()
+            for name, val in items:
+                cb.addItem(name, val)
+            cb.setCurrentIndex(max(0, cb.findData(self.s[key])))
+            cb.setFixedWidth(width)
+            cb.currentIndexChanged.connect(lambda _i: (self._set(key, cb.currentData()), after and after(),
+                                                       self._voice_timer.start()))
+            return cb
+
+        self.v_on = Toggle(bool(self.s["voice_on"]))
+        self.v_on.toggled.connect(self._on_voice_toggle)
+        row(g, "Слухати питання", self.v_on,
+            "Програма чує питання, знаходить його в базі й показує відповідь. Працює на вкладці «Питання»")
+        self.v_box = QWidget()
+        bl = QVBoxLayout(self.v_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(10)
+        g.addWidget(self.v_box)
+        self.v_src = combo((("Мікрофон", "mic"), ("Звук комп'ютера", "sys"), ("Обидва", "both")), "voice_source", 160,
+                           self._voice_rows)
+        row(bl, "Що слухати", self.v_src,
+            "Викладач у кімнаті або з колонок — мікрофон. Викладач у Zoom, а ви в навушниках — звук комп'ютера: "
+            "тоді ваш власний голос відповідей не перемикає")
+        self.v_dev = QComboBox()
+        self.v_dev.addItem("Системний", "")
+        if self.s["voice_device"]:
+            self.v_dev.addItem(self.s["voice_device"], self.s["voice_device"])
+            self.v_dev.setCurrentIndex(1)
+        self.v_dev.setFixedWidth(160)
+        self.v_dev.currentIndexChanged.connect(lambda _i: (self._set("voice_device", self.v_dev.currentData() or ""),
+                                                           self._voice_timer.start()))
+        row(bl, "Мікрофон", self.v_dev)
+        self.v_via = combo((("Сервер сайту", "site"), ("Мій ключ OpenAI", "openai")), "voice_via", 160,
+                           self._voice_rows)
+        row(bl, "Розпізнавання мови", self.v_via,
+            "Фрази (не тиша) надсилаються на розпізнавання в OpenAI — через сервер сайту «Препарати» або напряму")
+
+        def secret(key: str, ph: str) -> QLineEdit:
+            e = QLineEdit(self.s[key])
+            e.setEchoMode(QLineEdit.EchoMode.Password)
+            e.setPlaceholderText(ph)
+            e.setFixedWidth(160)
+            e.editingFinished.connect(lambda: e.text().strip() != self.s[key]
+                                      and (self._set(key, e.text().strip()), self._voice_timer.start()))
+            return e
+
+        self.v_pw = secret("voice_pw", "пароль")
+        self.v_pw_row = QWidget()
+        pl = QVBoxLayout(self.v_pw_row)
+        pl.setContentsMargins(0, 0, 0, 0)
+        row(pl, "Пароль сайту", self.v_pw, "Той самий, яким відкривається сайт")
+        bl.addWidget(self.v_pw_row)
+        self.v_key = secret("voice_key", "sk-…")
+        self.v_key_row = QWidget()
+        kl = QVBoxLayout(self.v_key_row)
+        kl.setContentsMargins(0, 0, 0, 0)
+        row(kl, "API-ключ OpenAI", self.v_key, "platform.openai.com → API keys")
+        bl.addWidget(self.v_key_row)
+        self.v_auto = Toggle(bool(self.s["voice_auto"]))
+        self.v_auto.toggled.connect(lambda v: (self._set("voice_auto", v), self._voice_rows(), self._voice_timer.start()))
+        row(bl, "Автопідказки", self.v_auto,
+            "Відповідь з'являється сама, щойно прозвучало питання. Вимкнено — лише за кнопкою «Що сказали?»")
+        self.v_sens = combo((("Максимальна", "max"), ("Висока", "high"), ("Середня", "mid"), ("Низька", "low")),
+                            "voice_sens", 160)
+        row(bl, "Чутливість", self.v_sens, "Тихо або здалеку — максимальна; шумно — нижча")
+        self.v_win = QSpinBox()
+        self.v_win.setRange(3, 12)
+        self.v_win.setSuffix(" с")
+        self.v_win.setValue(int(self.s["voice_win"]))
+        self.v_win.setFixedWidth(90)
+        self.v_win.valueChanged.connect(lambda v: (self._set("voice_win", int(v)), self._voice_timer.start()))
+        row(bl, "«Що сказали?» — скільки назад", self.v_win,
+            "Знаходить питання в щойно сказаному. Якщо в базі його немає — відповідає ШІ")
+        self.v_hk = HotkeyButton(self.s["voice_hotkey"])
+        self.v_hk.changed.connect(lambda hk: (self._set("voice_hotkey", hk), self._voice_key_apply()))
+        self.v_hk.recording_changed.connect(
+            lambda rec: (self.hotkey.unregister(), self.voice_hotkey.unregister()) if rec
+            else (self.apply_hotkey(), self._voice_key_apply()))
+        row(bl, "Клавіша «Що сказали?»", self.v_hk)
+        self.v_test = QPushButton("Перевірити: скажіть щось протягом 4 с")
+        self.v_test.clicked.connect(self._voice_test)
+        bl.addWidget(self.v_test)
+        self.v_test_lb = label("", "faint", wrap=True, select=True)
+        self.v_test_lb.hide()
+        bl.addWidget(self.v_test_lb)
+        self.v_usage = label("За цей запуск: 0 хв", "faint")
+        bl.addWidget(self.v_usage)
+        self._voice_rows()
+
+    def _voice_rows(self) -> None:
+        self.v_box.setVisible(bool(self.s["voice_on"]))
+        self.v_pw_row.setVisible(self.s["voice_via"] != "openai")
+        self.v_key_row.setVisible(self.s["voice_via"] == "openai")
+        self.v_dev.setEnabled(self.s["voice_source"] != "sys")
+        self.v_sens.setEnabled(True)
+
+    def _on_voice_toggle(self, v: bool) -> None:
+        self._set("voice_on", v)
+        self._voice_rows()
+        if v:
+            self._mics_refresh()
+        self._voice_timer.start()
+
+    def _mics_refresh(self) -> None:
+        def run() -> None:
+            try:
+                self.mics_found.emit(list_mics())
+            except Exception:
+                self.mics_found.emit([])
+
+        threading.Thread(target=run, daemon=True, name="mics").start()
+
+    def _on_mics(self, names: List[str]) -> None:
+        cur = self.s["voice_device"]
+        self.v_dev.blockSignals(True)
+        self.v_dev.clear()
+        self.v_dev.addItem("Системний", "")
+        for n in dict.fromkeys(names + ([cur] if cur else [])):
+            self.v_dev.addItem(n, n)
+        self.v_dev.setCurrentIndex(max(0, self.v_dev.findData(cur)))
+        self.v_dev.blockSignals(False)
+
+    def _voice_cfg(self) -> Dict:
+        return {"source": self.s["voice_source"], "device": self.s["voice_device"], "via": self.s["voice_via"],
+                "url": self.s["voice_url"] or SITE_URL, "password": self.s["voice_pw"], "key": self.s["voice_key"],
+                "auto": self.s["voice_auto"], "sens": self.s["voice_sens"], "window": self.s["voice_win"]}
+
+    def _voice_test(self) -> None:
+        self.v_pw.clearFocus()
+        self.v_key.clearFocus()
+        self.v_test.setEnabled(False)
+        self.v_test_lb.setText("Слухаю… скажіть, наприклад: «Розкажіть про класифікацію гіпоксії»")
+        self.v_test_lb.show()
+        self.voice.test(self._voice_cfg())
+
+    def on_voice_tested(self, ok: bool, text: str) -> None:
+        self.v_test.setEnabled(True)
+        self.v_test_lb.setText(("✓ " if ok else "✕ ") + text)
+        self.v_test_lb.show()
+        self._voice_timer.start()
+
+    def on_voice_usage(self, minutes: float, usd: float) -> None:
+        self.v_usage.setText(f"За цей запуск: {minutes:.1f} хв мовлення · ≈ ${usd:.3f}")
+
     def _q_rerender(self) -> None:
-        if self.q_shown:
+        if self.q_feed:
+            for f in self.q_feed:
+                f["sheet"].set_blocks(self._q_blocks(f["items"]))
+            self._q_fit()
+        elif self.q_shown:
             self._q_sig = ""
             self._q_render()
 
     def _q_fit_reset(self) -> None:
-        self.q_sheet._state = None
+        for sh in [self.q_sheet] + [f["sheet"] for f in self.q_feed]:
+            sh._state = None
         self._q_fit()
 
     def _q_diag(self) -> None:
@@ -1415,6 +1685,8 @@ class MainWindow(QWidget):
         self.status_lb.setText(t)
         self.dot.set_level(lv)
         self.scan_btn.setEnabled(self.ready)
+        self._voice_bar_update()
+        self._voice_timer.start()
         if self.s["mode"] == "auto" and self.ready and not self.busy:
             self.trigger(auto=True)
 
@@ -1433,6 +1705,10 @@ class MainWindow(QWidget):
             self.set_status(ocr_text, "error", tab="questions")
             return
         self.ready_tabs["questions"] = True
+        self.voice.set_index(load_index(self.q_bank, bundled_data_dir()))
+        self._voice_timer.start()
+        if self.s["voice_on"]:
+            self._mics_refresh()
         self._set_sub("questions", f"{n_q} питань · {n_sub} підпитань")
         self.set_status(f"Готово · {hotkey_text(self.s['hotkey'])} — сканувати", "ok", tab="questions")
         from . import ocr
@@ -1722,6 +1998,7 @@ class MainWindow(QWidget):
         # Чекаємо ШІ лише для цього кадру. Якщо для нового екрана ШІ не потрібен, відповідь, що ще в дорозі
         # для попереднього, показувати вже не можна (вона збережеться і з'явиться, коли той екран повернеться).
         self.q_wait_frame = res["frame"] if pending else None
+        self._q_wait_auto = bool(auto)
         if pending and int(self.s["q_ai_limit"]) > 0:
             self._q_limit.start(int(self.s["q_ai_limit"]) * 1000)
         else:
@@ -1729,15 +2006,17 @@ class MainWindow(QWidget):
         read = f"прочитано рядків: {res.get('n_lines', 0)}" if res.get("ocr") else "текст не прочитано"
         self._q_local = items
         if items:
-            shown_db = [x[1].qid for x in self.q_shown if x[0] == "db"]
-            ids = [x[1].qid for x in items]
+            shown_db = {x[1].qid for x in self.q_shown if x[0] == "db"}
+            ids = {x[1].qid for x in items}
             # Той самий набір питань не перемальовуємо: не збиваємо прокрутку й не прибираємо вже показані
             # відповіді ШІ. Так само — коли розпізнавання цього разу прочитало лише частину вже показаних
-            # питань (в авто-режимі або коли ще чекаємо ШІ: його відповідь оновить аркуш в on_q_ai).
-            keep = (auto or pending) and set(ids) <= set(shown_db)
+            # питань. В авто-режимі порівнюємо з тим, що було НА ЕКРАНІ минулого разу: якщо там нічого нового,
+            # то відповідь на почуте голосом питання не витісняється тим самим старим екраном.
+            keep = (auto and self.q_shown and ids <= self._q_screen) or (pending and ids <= shown_db)
             if not keep:
-                self.q_shown = items
-                self._q_render()
+                self._q_present(items)
+            if not (auto and ids <= self._q_screen):
+                self._q_screen = ids
             msg = f"{self._q_now()} · з бази · {t:.1f} с"
             if pending:
                 self.set_status(msg + " · решту шукає ШІ…", "busy", tab=T)
@@ -1746,7 +2025,7 @@ class MainWindow(QWidget):
                 self.set_status(msg + (" · " + page if page else ""), "ok", tab=T)
             return
         if pending:
-            if not auto or not self.q_shown:
+            if self._q_may_clear(auto):
                 self.q_shown = []
                 self._q_empty("ШІ читає питання з екрана…" if res.get("ai_mode") == "image" else
                               "Питання не з бази.\nШІ готує відповідь…", busy=True)
@@ -1754,7 +2033,7 @@ class MainWindow(QWidget):
             return
         note = res.get("ai_note")
         if res.get("ai_hint"):
-            if not auto or not self.q_shown:
+            if self._q_may_clear(auto):
                 self.q_shown = []
                 if res.get("ocr"):
                     self._q_empty("Питання не знайдено в базі.\nДодайте API-ключ у налаштуваннях,\n"
@@ -1767,7 +2046,8 @@ class MainWindow(QWidget):
                                   + "API-ключ — тоді питання читатиме ШІ зі знімка.")
             self.set_status(f"{self._q_now()} · не знайдено · {read}", "warn", tab=T)
             return
-        if not auto:
+        self._q_screen = set()                # на екрані питань немає: коли з'являться знову — покажемо
+        if not auto and self._q_may_clear(auto):
             self.q_shown = []
             if not res.get("ocr"):
                 self._q_empty("Не вдалося прочитати текст з екрана.\n" + (res.get("ocr_error") or ""))
@@ -1775,6 +2055,7 @@ class MainWindow(QWidget):
                 self._q_empty("На екрані не знайдено тексту.")
             else:
                 self._q_empty("На екрані не знайдено питань.")
+        if not auto:
             self.set_status(note or f"{self._q_now()} · не знайдено · {read}", "warn", tab=T)
         elif note:
             self.set_status(note, "warn", tab=T)
@@ -1785,8 +2066,114 @@ class MainWindow(QWidget):
         else:
             self.set_status(f"{self._q_now()} · не знайдено · {read}", "warn", tab=T)
 
+    # ---------------------------------------------------------- голос
+    def _voice_bar_update(self) -> None:
+        on = bool(self.s["voice_on"]) and self.tab == "questions"
+        self.voice_bar.setVisible(on)
+        self.v_replay.setToolTip("Знайти питання в щойно сказаному · " + hotkey_text(self.s["voice_hotkey"]))
+
+    def apply_voice(self) -> None:
+        """Вмикає або вимикає слухання відповідно до налаштувань і відкритої вкладки."""
+        self._voice_bar_update()
+        want = bool(self.s["voice_on"]) and self.tab == "questions" and self.ready_tabs["questions"]
+        self._voice_key_apply()
+        if not want:
+            self.voice.stop()
+            return
+        self.v_meter.off = False
+        self.v_heard.set_full("Слухаю…" if self.s["voice_auto"] else "Слухаю — натисніть «Що сказали?»")
+        self.voice.start(self._voice_cfg())
+
+    def _voice_key_apply(self) -> None:
+        if self.s["voice_on"] and self.s["voice_hotkey"] != self.s["hotkey"]:
+            ok = self.voice_hotkey.register(self.s["voice_hotkey"])
+            if self.voice_hotkey.available and not ok:
+                self.set_status(f"Клавіша {hotkey_text(self.s['voice_hotkey'])} зайнята — оберіть іншу "
+                                "(Налаштування → Голос)", "warn", tab="questions")
+        else:
+            self.voice_hotkey.unregister()
+
+    def voice_replay(self) -> None:
+        if not self.s["voice_on"]:
+            return
+        if self.tab != "questions":
+            self.set_tab("questions")
+        if not self.voice.replay():
+            self.apply_voice()
+            return
+        self.v_heard.set_full("Шукаю в щойно сказаному…")
+
+    def voice_pause(self, on: bool) -> None:
+        self.voice.set_paused(on)
+        self.v_pause.setText("Далі" if on else "Пауза")
+        self.v_meter.off = on
+        self.v_meter.update()
+        self.v_heard.set_full("Пауза — відповіді не змінюються" if on else "Слухаю…")
+
+    def on_voice_state(self, text: str, level: str) -> None:
+        if level == "error" or level == "warn":
+            self.v_heard.setStyleSheet(f"color: {RED if level == 'error' else AMBER};")
+        else:
+            self.v_heard.setStyleSheet("")
+        self.v_heard.set_full(text or ("Пауза — відповіді не змінюються" if self.voice.paused else "Слухаю…"))
+
+    def on_voice_level(self, v: float, voice: bool) -> None:
+        self.v_meter.set_level(v, voice)
+
+    def on_voice_heard(self, text: str) -> None:
+        if not self.voice.paused:
+            self.v_heard.setStyleSheet("")
+            self.v_heard.set_full(f"«{text}»")
+
+    def on_voice_hit(self, r: Dict) -> None:
+        if r.get("auto") and self.voice.paused:
+            return
+        self.q_voice_frame = None
+        self._v_limit.stop()
+        self._q_present([("db", it) for it in r["items"]], voice=True)
+        page = self._q_page_text()
+        self.set_status(f"{self._q_now()} · почуто · з бази · {r.get('time', 0):.1f} с" + (" · " + page if page else ""),
+                        "ok", tab="questions")
+
+    def on_voice_miss(self, text: str, why: str) -> None:
+        T = "questions"
+        if not text:
+            self.v_heard.set_full({"тиша": f"За останні {self.s['voice_win']} с нічого не почуто",
+                                   "не розібрати": "Не вдалося розібрати — спробуйте ще раз"}.get(why, why))
+            return
+        if not (self.s["ai_enabled"] and self.s["api_key"]):
+            self.set_status(f"{self._q_now()} · почутого питання немає в базі", "warn", tab=T)
+            return
+        self.set_status("Почутого питання немає в базі · питаю ШІ…", "busy", tab=T)
+        self.req_qask.emit({"text": text, "api_key": self.s["api_key"], "model": self.s["model"]})
+
+    def _on_q_asked(self, frame: int) -> None:
+        self.q_voice_frame = frame
+        if int(self.s["q_ai_limit"]) > 0:
+            self._v_limit.start(int(self.s["q_ai_limit"]) * 1000)
+
+    def _on_v_limit(self) -> None:
+        if self.q_voice_frame is not None:
+            self.q_voice_frame = None
+            self.set_status(f"{self._q_now()} · ШІ не вклався в {self.s['q_ai_limit']} с", "warn", tab="questions")
+
+    def _on_voice_ai(self, r: Dict) -> None:
+        self.q_voice_frame = None
+        self._v_limit.stop()
+        items = [("ai", e) for e in r.get("entries", []) if e.get("answer") or e.get("choice")]
+        if not items:
+            self.set_status(f"{self._q_now()} · у почутому немає питання", "warn", tab="questions")
+            return
+        self._q_present(items, voice=True)
+        self.set_status(f"{self._q_now()} · почуто · відповідь ШІ · "
+                        + ("з кешу" if r.get("cached") else f"{r.get('time', 0):.1f} с"), "ok", tab="questions")
+
+    # ---------------------------------------------------------- питання: відповідь ШІ
     def on_q_ai(self, r: Dict) -> None:
         T = "questions"
+        if r.get("frame") is not None and r.get("frame") == self.q_voice_frame:
+            self._on_voice_ai(r)
+            return
         if r.get("frame") != self.q_wait_frame:
             return
         partial = bool(r.get("partial"))          # знайдене в базі; на решту питань ШІ ще відповідає
@@ -1806,12 +2193,15 @@ class MainWindow(QWidget):
         # ШІ бачив увесь екран — порядок беремо його; знайдене лише локально додаємо слідом
         items = self._q_order((got + base) if r.get("mode") == "image" else (base + got))
         if not items:
-            self.q_shown = []
-            self._q_empty("ШІ не знайшов питань на екрані.")
+            if not self.q_feed:
+                self.q_shown = []
+                self._q_empty("ШІ не знайшов питань на екрані.")
             self.set_status(f"{self._q_now()} · питань немає · {src}", "warn", tab=T)
             return
-        self.q_shown = items
-        self._q_render()
+        ids = {self._q_id(x) for x in items}
+        if not (self._q_wait_auto and self.q_shown and ids <= self._q_screen):
+            self._q_present(items)
+        self._q_screen = ids
         parts = []
         n_db = sum(1 for x in items if x[0] == "db")
         if n_db:
@@ -1841,6 +2231,11 @@ class MainWindow(QWidget):
                         + f"ШІ не вклався в {n} с", "warn", tab="questions")
 
     def on_q_ai_error(self, frame: int, msg: str) -> None:
+        if frame == self.q_voice_frame:
+            self.q_voice_frame = None
+            self._v_limit.stop()
+            self.set_status("ШІ недоступний: " + msg[:80], "error", tab="questions")
+            return
         if frame != self.q_wait_frame:
             return
         self.q_wait_frame = None
@@ -1881,7 +2276,146 @@ class MainWindow(QWidget):
         return res
 
     # ---- аркуш відповідей
-    def _q_blocks(self) -> List[Dict]:
+    @staticmethod
+    def _q_id(x) -> str:
+        kind, obj = x
+        return obj.qid if kind == "db" else "ai:" + re.sub(r"\W+", " ", str(obj.get("question", "")).lower()).strip()
+
+    def _q_may_clear(self, auto: bool) -> bool:
+        """Чи можна замінити показане повідомленням («читаю…», «не знайдено»): стрічка відповідей не зникає ніколи."""
+        return not self.q_feed and (not auto or not self.q_shown)
+
+    def _q_present(self, items: List, voice: bool = False) -> None:
+        """Показати відповіді: одним аркушем або — у режимі стрічки — додати зверху до попередніх."""
+        self.voice.shown = [x[1] for x in items if x[0] == "db"]
+        self.q_shown = items
+        if self.s["q_feed"]:
+            self._feed_push(items)
+        else:
+            self._q_render()
+
+    # ---- стрічка («водоспад»): нове зверху, старе сповзає вниз
+    FEED_MAX = 40
+
+    @staticmethod
+    def _feed_groups(items: List) -> List[Dict]:
+        out: List[Dict] = []
+        for x in items:
+            kind, obj = x
+            key = f'{obj.part}-{obj.parent["n"]}' if kind == "db" else (
+                "ai:" + obj["title"] if obj.get("title") else MainWindow._q_id(x))
+            g = next((g for g in out if g["key"] == key), None)
+            if g is None:
+                out.append({"key": key, "items": [x]})
+            else:
+                g["items"].append(x)
+        return out
+
+    def _feed_push(self, items: List) -> None:
+        self.q_sheet.hide()
+        self._q_sig = ""
+        self._q_empty_drop()
+        groups = self._feed_groups(items)
+        have = {f["key"]: f for f in self.q_feed}
+        new = [g for g in groups if g["key"] not in have]
+        for g in groups:                              # те саме питання: доповнюємо підпитаннями, яких ще не було
+            f = have.get(g["key"])
+            if f is None:
+                continue
+            ids = {self._q_id(x) for x in f["items"]}
+            add = [x for x in g["items"] if self._q_id(x) not in ids]
+            whole = any(k == "db" and not o.sub for k, o in f["items"])
+            if add and not whole:
+                f["items"] = self._q_order(f["items"] + add)
+                f["sheet"].set_blocks(self._q_blocks(f["items"]))
+        if not new:
+            keys = [g["key"] for g in groups]
+            if self.q_feed and self.q_feed[0]["key"] in keys:
+                self._q_fit()
+                self._feed_scroll(None)
+                return
+            new = [have[k] for k in keys if k in have]        # питання вже було нижче — піднімаємо нагору
+            for f in new:
+                self.q_feed.remove(f)
+                self.qrl.removeWidget(f["sheet"])
+        old = self.q_feed[0]["sheet"] if self.q_feed else None      # найновіша з попередніх
+        here = self.qscroll.verticalScrollBar().value()
+        anchor = None                                 # давніша відповідь, яку зараз читають, і де вона у вікні
+        if old is not None and here > old.y() + old.height():
+            f = next((f for f in self.q_feed if f["sheet"].y() + f["sheet"].height() > here), None)
+            anchor = (f["sheet"], f["sheet"].y() - here) if f else None
+        for i, g in enumerate(new):
+            if "sheet" not in g:
+                g["sheet"] = AnswerSheet()
+                g["sheet"].set_blocks(self._q_blocks(g["items"]))
+            self.qrl.insertWidget(1 + i, g["sheet"])
+            g["sheet"].show()
+            self.q_feed.insert(i, g)
+        while len(self.q_feed) > self.FEED_MAX:
+            f = self.q_feed.pop()
+            self.qrl.removeWidget(f["sheet"])
+            f["sheet"].hide()
+            f["sheet"].deleteLater()
+        self.q_clear.show()
+        self._q_fit()
+        self._feed_scroll(old, anchor)
+
+    def _feed_scroll(self, old: Optional[QWidget], anchor=None) -> None:
+        """Плавно «зсуває» старі відповіді вниз. Якщо людина саме читає давнішу відповідь нижче — лишає її на місці."""
+        sb = self.qscroll.verticalScrollBar()
+        if getattr(self, "_feed_anim", None) is not None:
+            self._feed_anim.stop()
+        vp = self.qscroll.viewport()
+        if not old or not self.isVisible():
+            sb.setValue(0)
+            return
+        vp.setUpdatesEnabled(False)
+
+        def go() -> None:
+            vp.setUpdatesEnabled(True)
+            if not self.q_feed:
+                return
+            if anchor is not None:
+                sb.setValue(anchor[0].y() - anchor[1])
+                self.set_status(self.status_lb.text() + " · ↑ нова вгорі", "ok", tab="questions")
+                return
+            sb.setValue(min(max(0, old.y() - self.q_feed[0]["sheet"].y()), sb.maximum()))
+            a = QPropertyAnimation(sb, b"value", self)
+            a.setDuration(280)
+            a.setStartValue(sb.value())
+            a.setEndValue(0)
+            a.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._feed_anim = a
+            a.start()
+
+        QTimer.singleShot(0, go)
+
+    def _feed_drop(self) -> None:
+        if getattr(self, "_feed_anim", None) is not None:
+            self._feed_anim.stop()
+        for f in self.q_feed:
+            self.qrl.removeWidget(f["sheet"])
+            f["sheet"].hide()
+            f["sheet"].deleteLater()
+        self.q_feed = []
+        self.q_clear.hide()
+
+    def _feed_clear(self) -> None:
+        self._feed_drop()
+        self.q_shown = []
+        self.voice.shown = []
+        self._q_screen = set()
+        self._q_empty()
+
+    def _feed_toggle(self, on: bool) -> None:
+        self._set("q_feed", on)
+        items = self.q_shown
+        self._feed_drop()
+        self._q_sig = ""
+        if items:
+            self._q_present(items)
+
+    def _q_blocks(self, items: Optional[List] = None) -> List[Dict]:
         """Записи (з бази / ШІ) → блоки аркуша. Підпитання одного питання, що стоять поруч, — один блок."""
         detail = self.s["q_detail"]
 
@@ -1894,7 +2428,7 @@ class MainWindow(QWidget):
             return {"head": head, "body": sub.get("m") or sub["a"], "fmt": "seg" if sub.get("m") else "md"}
 
         blocks: List[Dict] = []
-        for kind, obj in self.q_shown:
+        for kind, obj in (self.q_shown if items is None else items):
             if kind == "db":
                 par = obj.parent
                 pid = (obj.part, par["n"])
@@ -1924,16 +2458,29 @@ class MainWindow(QWidget):
             return
         keep_scroll = bool(self._q_sig) and self.q_sheet.isVisible() and sig.startswith(self._q_sig[:-1])
         self._q_sig = sig
-        if self._q_empty_w is not None:
-            self.qrl.removeWidget(self._q_empty_w)
-            self._q_empty_w.hide()
-            self._q_empty_w.deleteLater()
-            self._q_empty_w = None
+        self._q_empty_drop()
         self.q_sheet.set_blocks(blocks)
         self.q_sheet.show()
         self._q_fit()
         if not keep_scroll:
             self.qscroll.verticalScrollBar().setValue(0)
+
+    def _q_empty_drop(self) -> None:
+        if self._q_empty_w is not None:
+            self.qrl.removeWidget(self._q_empty_w)
+            self._q_empty_w.hide()
+            self._q_empty_w.deleteLater()
+            self._q_empty_w = None
+
+    def _q_inner(self) -> int:
+        """Ширина аркуша. У стрічці смуга прокрутки є майже завжди, тому рахуємо одразу з нею."""
+        vp = self.qscroll.viewport()
+        sb = self.qscroll.verticalScrollBar()
+        m = self.qrl.contentsMargins()
+        w = vp.width() + (sb.width() if sb.isVisible() else 0)
+        if len(self.q_feed) > 1:
+            w -= sb.sizeHint().width()
+        return w - m.left() - m.right()
 
     def _q_fit(self) -> None:
         """Підбирає вигляд аркуша, щоб уся відповідь вміщалася у вікно без прокрутки: спершу звичайний
@@ -1941,15 +2488,18 @@ class MainWindow(QWidget):
         і так до найменшого дозволеного шрифту. Не вміщається й так — лишається прокрутка (листання
         повторним натисканням кнопки)."""
         self._q_total_h = 0
-        if self.q_sheet.isHidden() or not self.q_shown:
-            return
-        vp = self.qscroll.viewport()
-        sb = self.qscroll.verticalScrollBar()
-        width = vp.width() + (sb.width() if sb.isVisible() else 0)   # ширина без смуги прокрутки
-        height = vp.height()
         base = int(self.s["q_font_px"])
+        if self.q_feed:
+            sheet = self.q_feed[0]["sheet"]                  # у вікно вміщаємо найновішу; старіші — звичайним розміром
+            for f in self.q_feed[1:]:
+                f["sheet"].apply(base, False)
+        else:
+            sheet = self.q_sheet
+            if sheet.isHidden() or not self.q_shown:
+                return
+        width, height = self.qscroll.viewport().width(), self.qscroll.viewport().height()
         if not self.res_stack.isVisible() or width < 120 or height < 120:
-            self.q_sheet.apply(base, False)
+            sheet.apply(base, False)
             return                                                     # вікно ще не показане
         lo = max(8, min(base, int(self.s["q_min_px"])))
         if self.s["q_fit"]:
@@ -1960,16 +2510,16 @@ class MainWindow(QWidget):
         else:
             order = [(base, False)]
         m = self.qrl.contentsMargins()
-        inner = width - m.left() - m.right()
+        inner = self._q_inner()
         for px, flow in order:
-            self.q_sheet.apply(px, flow)
-            self._q_total_h = self.q_sheet.height_for(inner) + m.top() + m.bottom()
+            sheet.apply(px, flow)
+            self._q_total_h = sheet.height_for(inner) + m.top() + m.bottom()
             if self._q_total_h <= height - 4:
                 return
         if len(order) > 1:
             # не вміщається навіть найдрібнішим шрифтом — тоді краще звичайний розмір і листання
-            self.q_sheet.apply(*order[0])
-            self._q_total_h = self.q_sheet.height_for(inner) + m.top() + m.bottom()
+            sheet.apply(*order[0])
+            self._q_total_h = sheet.height_for(inner) + m.top() + m.bottom()
 
     # ---- листання: відповідь не вміщається, а прокручувати руками не можна —
     # повторне натискання кнопки / гарячої клавіші на тому самому екрані показує наступну частину
@@ -1980,22 +2530,27 @@ class MainWindow(QWidget):
         extra = getattr(self, "_q_total_h", 0) - self.qscroll.viewport().height()
         return 1 if extra <= 6 else 1 + -(-extra // self._q_step())
 
+    def _q_page_max(self) -> int:
+        """Докуди гортає клавіша: у стрічці — лише в межах найновішої відповіді."""
+        mx = self.qscroll.verticalScrollBar().maximum()
+        return min(mx, max(0, self._q_total_h - self.qscroll.viewport().height())) if self.q_feed else mx
+
     def _q_page_text(self) -> str:
         n = self._q_pages()
         if n <= 1:
             return ""
         sb = self.qscroll.verticalScrollBar()
-        k = n if sb.value() >= sb.maximum() > 0 else 1 + round(sb.value() / self._q_step())
+        k = n if sb.value() >= self._q_page_max() > 0 else 1 + round(sb.value() / self._q_step())
         k = max(1, min(n, k))
         hk = hotkey_text(self.s["hotkey"])
         return f"частина {k}/{n} · {hk} — " + ("на початок" if k == n else "далі")
 
     def _q_page_next(self) -> None:
         sb = self.qscroll.verticalScrollBar()
-        if sb.value() >= sb.maximum():
+        if sb.value() >= self._q_page_max():
             sb.setValue(0)
         else:
-            sb.setValue(min(sb.maximum(), sb.value() + self._q_step()))
+            sb.setValue(min(self._q_page_max(), sb.value() + self._q_step()))
 
     def eventFilter(self, obj, ev):  # noqa: N802
         if ev.type() == QEvent.Type.Resize and obj is getattr(self, "_q_vp", None):
@@ -2009,10 +2564,8 @@ class MainWindow(QWidget):
         self._q_sig = ""
         self._q_total_h = 0
         self.q_sheet.hide()
-        if self._q_empty_w is not None:
-            self.qrl.removeWidget(self._q_empty_w)
-            self._q_empty_w.hide()
-            self._q_empty_w.deleteLater()
+        self.voice.shown = []
+        self._q_empty_drop()
         box = QWidget()
         bl = QVBoxLayout(box)
         bl.setContentsMargins(10, 60, 10, 10)
@@ -2108,7 +2661,9 @@ class MainWindow(QWidget):
 
     def _shutdown(self) -> None:
         self.timer.stop()
+        self.voice.stop(2.0)
         self.hotkey.unregister()
+        self.voice_hotkey.unregister()
         if self.thread.isRunning():
             self.thread.quit()
             self.thread.wait(3000)

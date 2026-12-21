@@ -10,15 +10,16 @@ with open(os.path.join(ROOT, "prepscan", "version.py"), encoding="utf-8") as f:
 
 from PyInstaller.utils.hooks import collect_submodules  # noqa: E402
 
-HIDDEN = ["prepscan._build_info", "certifi"]
+HIDDEN = ["prepscan._build_info", "certifi", "sounddevice", "_cffi_backend"]
 EXTRA_DATAS = []
 if sys.platform == "darwin":
-    for mod in ("objc", "Foundation", "CoreFoundation", "Quartz", "CoreML", "Vision"):
+    for mod in ("objc", "Foundation", "CoreFoundation", "Quartz", "CoreML", "Vision", "CoreMedia", "ScreenCaptureKit"):
         try:
             HIDDEN += collect_submodules(mod)
         except Exception:
             pass
 elif sys.platform == "win32":
+    HIDDEN += ["pyaudiowpatch"]
     try:
         HIDDEN += collect_submodules("winrt")
     except Exception:
@@ -69,6 +70,8 @@ app = BUNDLE(  # noqa: F821
         "CFBundleVersion": VERSION,
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
+        # без цього рядка macOS аварійно закриває програму при першому зверненні до мікрофона
+        "NSMicrophoneUsageDescription": "Щоб чути питання й одразу показувати відповідь (функція «Голос» у налаштуваннях).",
         "LSApplicationCategoryType": "public.app-category.education",
         "NSHumanReadableCopyright": "Препарати",
     },
